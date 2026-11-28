@@ -1,15 +1,18 @@
-// Keyboard and mouse: WASD, space, shift, 1-5, E, R, Esc/P, wheel, left/right click.
-// The game decides what each means; this module only reports state and events.
-// Mouse look is read only while the canvas holds the pointer lock.
+// input.js — keyboard and mouse state, nothing more.
+//
+// The game asks two kinds of question: state ("is W held?", "is the button still down?")
+// and events ("was E pressed this frame?"). Events live in a set that the game drains at
+// the end of each update, so a key is never handled twice or lost between frames.
+// Mouse movement is only collected while the canvas owns the pointer lock.
 
 export class Input {
   constructor(canvas) {
     this.canvas = canvas;
-    this.keys = new Set();
+    this.held = new Set();
     this.pressed = new Set();
     this.mouseDX = 0;
     this.mouseDY = 0;
-    this.wheel = 0;
+    this.wheelSteps = 0;
     this.mineHeld = false;
     this.placeHeld = false;
     this.onMine = null;
@@ -17,14 +20,20 @@ export class Input {
 
     window.addEventListener('keydown', (event) => {
       if (event.repeat) return;
-      this.keys.add(event.code);
+      this.held.add(event.code);
       this.pressed.add(event.code);
-      if (['Space', 'ArrowUp', 'ArrowDown', 'Tab'].includes(event.code)) event.preventDefault();
+      // Stop the page scrolling under the game.
+      if (event.code === 'Space' || event.code === 'ArrowUp' || event.code === 'ArrowDown' || event.code === 'Tab') {
+        event.preventDefault();
+      }
     });
+
     window.addEventListener('keyup', (event) => {
-      this.keys.delete(event.code);
+      this.held.delete(event.code);
     });
-    window.addEventListener('blur', () => this.keys.clear());
+
+    // Losing focus must not leave a key stuck down.
+    window.addEventListener('blur', () => this.held.clear());
 
     document.addEventListener('mousemove', (event) => {
       if (document.pointerLockElement !== this.canvas) return;
@@ -35,21 +44,23 @@ export class Input {
     canvas.addEventListener('mousedown', (event) => {
       if (event.button === 0) {
         this.mineHeld = true;
-        if (this.onMine) this.onMine();
+        this.onMine?.();
       } else if (event.button === 2) {
         this.placeHeld = true;
-        if (this.onPlace) this.onPlace();
+        this.onPlace?.();
       }
     });
+
     window.addEventListener('mouseup', (event) => {
       if (event.button === 0) this.mineHeld = false;
       if (event.button === 2) this.placeHeld = false;
     });
+
     canvas.addEventListener('contextmenu', (event) => event.preventDefault());
     canvas.addEventListener(
       'wheel',
       (event) => {
-        this.wheel += Math.sign(event.deltaY);
+        this.wheelSteps += Math.sign(event.deltaY);
         event.preventDefault();
       },
       { passive: false },
@@ -57,16 +68,18 @@ export class Input {
   }
 
   down(code) {
-    return this.keys.has(code);
+    return this.held.has(code);
   }
 
+  // True at most once per physical press.
   consume(code) {
     if (!this.pressed.has(code)) return false;
     this.pressed.delete(code);
     return true;
   }
 
-  consumeMouse() {
+  // Accumulated pointer motion since the last call.
+  consumeLook() {
     const dx = this.mouseDX;
     const dy = this.mouseDY;
     this.mouseDX = 0;
@@ -75,9 +88,9 @@ export class Input {
   }
 
   consumeWheel() {
-    const value = this.wheel;
-    this.wheel = 0;
-    return value;
+    const steps = this.wheelSteps;
+    this.wheelSteps = 0;
+    return steps;
   }
 
   endFrame() {

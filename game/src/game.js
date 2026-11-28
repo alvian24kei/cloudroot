@@ -1,6 +1,10 @@
-// Cloudroot's rules, in one place: the state machine (title, play, pause, win, game over),
-// mining and placing, glowseed planting, the crumble, the clock, the score and the loop.
-// Voxel geometry is rebuilt only for the chunks a change marked dirty.
+// game.js — Cloudroot's rules and its loop.
+//
+// This is the only module that knows how the pieces fit: it owns the state machine
+// (title, play, pause, win, end), turns input into mining, placing and planting, updates
+// the crumble and the trees, keeps chunks meshed, and decides when a run is over.
+// Update order per frame is deliberate: clock, look, keys, movement, actions, systems,
+// meshing, particles, view, HUD, win/lose checks.
 
 import * as THREE from '../vendor/three.module.min.js';
 import { WORLD, BLOCK, BLOCKS, PLACEABLE, PLAYER } from './config.js';
@@ -18,6 +22,7 @@ import { Screens } from './screens.js';
 import { createAtlasCanvas } from './textures.js';
 import { makeRng } from './random.js';
 
+// Debris colour per block; falls back to pale grey for anything unlisted.
 const CHIP_COLORS = {
   [BLOCK.GRASS]: 0x7fc665,
   [BLOCK.DIRT]: 0x9a704c,
@@ -28,40 +33,50 @@ const CHIP_COLORS = {
   [BLOCK.ROOT]: 0xe8cd9c,
 };
 
+const MINE_REPEAT = 0.24; // seconds between held-click hits
+
 export class Game {
   constructor(canvas, options = {}) {
     this.canvas = canvas;
     this.seed = options.seed ?? WORLD.seed;
     this.shot = options.shot ?? null;
+    this.frozen = false;
+
     this.view = new View(canvas);
     this.input = new Input(canvas);
     this.sound = new Sound();
     this.screens = new Screens();
     this.hud = new Hud(createAtlasCanvas());
+
+    // Trees, sprouts and tendrils live in their own group so a reset can clear them all.
     this.floraGroup = new THREE.Group();
     this.view.scene.add(this.floraGroup);
-    this.chunks = new Map();
-    this.particles = new Particles(this.view.scene);
-    this.flowerMesh = null;
-    this.frozen = false;
 
+    this.chunks = new Map();
+    this.flowerMesh = null;
+    this.particles = new Particles(this.view.scene);
+
+    // The wireframe cube around whatever the crosshair is on.
     const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.004, 1.004, 1.004));
-    this.highlight = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0xeafcff, transparent: true, opacity: 0.6 }));
+    this.highlight = new THREE.LineSegments(
+      edges,
+      new THREE.LineBasicMaterial({ color: 0xeafcff, transparent: true, opacity: 0.6 }),
+    );
     this.highlight.visible = false;
     this.view.scene.add(this.highlight);
 
     this.state = 'title';
-    this.time = 0;
-    this.selected = 0;
     this.reset(this.seed);
     this.bindUi();
     this.bindPointer();
+
     this.hud.setVisible(false);
     this.screens.show('title');
   }
 
-  // ---------------------------------------------------------------- setup
+  // ------------------------------------------------------------------ setup
 
+  // Builds a fresh island in place, reusing the renderer and the HUD.
   reset(seed) {
     this.seed = seed;
     this.rng = makeRng(seed * 104729 + 29);
@@ -70,18 +85,22 @@ export class Game {
     for (const entry of this.chunks.values()) this.removeChunkMesh(entry);
     this.chunks.clear();
     this.floraGroup.clear();
+    this.flowerMesh = null;
 
     this.particles.clear();
     this.world = new World(seed);
     this.crumble = new Crumble(this.world, {
-      onBreak: (candidate, block) => this.onCrumbled(candidate, block),
+      onBreak: (candidate, removed) => this.onCrumbled(candidate, removed),
       onStage: () => {},
     });
     this.roots = new Roots(this.world, this.floraGroup, this.sound, (fresh) => this.onRooted(fresh));
     this.player = new Player(this.world);
 
-    const top = this.world.topSolid(WORLD.sx / 2, WORLD.sz / 2);
-    this.player.placeAt(WORLD.sx / 2 + 0.5, Math.max(top + 1.02, 2), WORLD.sz / 2 + 0.5);
+    // Stand on the middle of the island, facing out at a three-quarter angle.
+    const cx = WORLD.sx / 2;
+    const cz = WORLD.sz / 2;
+    const top = this.world.topSolid(cx, cz);
+    this.player.placeAt(cx + 0.5, Math.max(top + 1.02, 2), cz + 0.5);
     this.player.yaw = Math.PI * 0.25;
     this.player.pitch = -0.12;
 
@@ -92,7 +111,7 @@ export class Game {
     this.time = 0;
     this.selected = 0;
     this.miningCooldown = 0;
-    this.lastTarget = null;
+    this.targetName = '';
 
     this.rebuildAllChunks();
     this.rebuildFlowers();
@@ -110,19 +129,25 @@ export class Game {
   }
 
   bindPointer() {
+    // A click on the canvas takes the mouse; the browser requires the call in a gesture.
     this.canvas.addEventListener('click', () => {
       if (this.state === 'play' && !this.shot && document.pointerLockElement !== this.canvas) {
         this.canvas.requestPointerLock?.();
       }
     });
+
     document.addEventListener('pointerlockchange', () => {
-      this.locked = document.pointerLockElement === this.canvas;
-      if (!this.locked && this.state === 'play' && !this.shot) this.pause();
+      // Losing the pointer mid-run is the player asking to stop. A shot page never
+      // locks in the first place, so it must not react here either.
+      if (document.pointerLockElement !== this.canvas && this.state === 'play' && !this.shot) {
+        this.pause();
+      }
     });
+
     this.input.onMine = () => {
       if (this.state === 'play' && this.miningCooldown <= 0) {
         this.mine();
-        this.miningCooldown = 0.24;
+        this.miningCooldown = MINE_REPEAT;
       }
     };
     this.input.onPlace = () => {
@@ -130,62 +155,67 @@ export class Game {
     };
   }
 
-  // ---------------------------------------------------------------- state
+  // ------------------------------------------------------------------ states
 
   begin() {
     this.sound.ensure();
+    this.enterPlay();
+    this.hud.toast('Root the ground before the rim gives way');
+  }
+
+  // Shared by start, resume, endless and restart.
+  enterPlay() {
     this.state = 'play';
     this.screens.hideAll();
     this.hud.setVisible(true);
     if (!this.shot) this.canvas.requestPointerLock?.();
-    this.hud.toast('Root the ground before the rim gives way');
   }
 
   pause() {
     if (this.state !== 'play') return;
     this.state = 'pause';
-    // Keys pressed while paused must not fire the moment play resumes.
+    // Keys pressed during the pause must not fire on resume.
     this.input.endFrame();
+    // Release the mouse: while the pointer is locked, clicks never reach the menu buttons.
+    this.releasePointer();
     this.screens.show('pause');
+  }
+
+  releasePointer() {
+    if (document.pointerLockElement === this.canvas) document.exitPointerLock?.();
   }
 
   resume() {
     if (this.state !== 'pause') return;
-    this.state = 'play';
-    this.screens.hideAll();
-    if (!this.shot) this.canvas.requestPointerLock?.();
+    this.enterPlay();
   }
 
   endless() {
-    this.state = 'play';
-    this.screens.hideAll();
-    this.hud.setVisible(true);
-    if (!this.shot) this.canvas.requestPointerLock?.();
+    if (this.state !== 'win') return;
+    this.enterPlay();
     this.hud.toast('Endless: keep anchoring what is left');
   }
 
   restart() {
     this.reset(this.seed);
-    this.state = 'play';
-    this.screens.hideAll();
-    this.hud.setVisible(true);
-    if (!this.shot) this.canvas.requestPointerLock?.();
+    this.enterPlay();
     this.hud.toast('A new island, same story');
   }
 
-  endRun(reasonStyle) {
+  endRun(cause) {
     this.state = 'end';
     this.hud.setVisible(false);
+    const fell = cause === 'fall';
     this.screens.fillEnd({
-      title: reasonStyle === 'fall' ? 'You fell into the sky' : 'The island is gone',
-      reason: reasonStyle === 'fall' ? 'Gravity kept its promise.' : 'The rim ate the last block.',
+      title: fell ? 'You fell into the sky' : 'The island is gone',
+      reason: fell ? 'Gravity kept its promise.' : 'The rim ate the last block.',
       score: this.score(),
       crystals: this.crystals,
       anchored: this.anchored,
       time: formatTime(this.time),
     });
     this.screens.show('end');
-    document.exitPointerLock?.();
+    this.releasePointer();
     this.sound.lose();
   }
 
@@ -194,7 +224,7 @@ export class Game {
     this.state = 'win';
     this.screens.fillWin({ score: this.score(), anchored: this.anchored, time: formatTime(this.time) });
     this.screens.show('win');
-    document.exitPointerLock?.();
+    this.releasePointer();
     this.sound.win();
   }
 
@@ -202,16 +232,17 @@ export class Game {
     return this.crystals * 10 + this.anchored;
   }
 
-  // ---------------------------------------------------------------- input
+  // ------------------------------------------------------------------ input
 
   look() {
     if (document.pointerLockElement !== this.canvas) return;
-    const { dx, dy } = this.input.consumeMouse();
+    const { dx, dy } = this.input.consumeLook();
     this.player.yaw -= dx * 0.0022;
     this.player.pitch = Math.max(-1.5, Math.min(1.5, this.player.pitch - dy * 0.0022));
   }
 
   handleKeys() {
+    // R restarts from any state, including the end screen.
     if (this.input.consume('KeyR')) {
       this.restart();
       return;
@@ -222,6 +253,7 @@ export class Game {
       this.pause();
       return;
     }
+
     for (let i = 0; i < PLACEABLE.length; i += 1) {
       if (this.input.consume(`Digit${i + 1}`)) this.selected = i;
     }
@@ -232,29 +264,38 @@ export class Game {
     if (this.input.consume('KeyE')) this.plant();
   }
 
-  // ---------------------------------------------------------------- actions
+  // ------------------------------------------------------------------ actions
 
+  // The unit vector the camera looks along.
   lookDirection() {
     const cos = Math.cos(this.player.pitch);
-    return { x: -Math.sin(this.player.yaw) * cos, y: Math.sin(this.player.pitch), z: -Math.cos(this.player.yaw) * cos };
+    return {
+      x: -Math.sin(this.player.yaw) * cos,
+      y: Math.sin(this.player.pitch),
+      z: -Math.cos(this.player.yaw) * cos,
+    };
   }
 
-  // Voxel DDA: walks the grid face by face and returns the first block the crosshair meets.
+  // Amanatides-Woo voxel walk: steps cell to cell along the ray and returns the first
+  // non-air block, with the normal of the face it entered through (needed for placing).
   raycast(maxDistance = PLAYER.reach) {
     const eye = this.player.eye();
     const dir = this.lookDirection();
     let x = Math.floor(eye.x);
     let y = Math.floor(eye.y);
     let z = Math.floor(eye.z);
+
     const stepX = Math.sign(dir.x);
     const stepY = Math.sign(dir.y);
     const stepZ = Math.sign(dir.z);
     const invX = dir.x === 0 ? Infinity : Math.abs(1 / dir.x);
     const invY = dir.y === 0 ? Infinity : Math.abs(1 / dir.y);
     const invZ = dir.z === 0 ? Infinity : Math.abs(1 / dir.z);
-    let tMaxX = dir.x === 0 ? Infinity : ((stepX > 0 ? x + 1 - eye.x : eye.x - x) * invX);
-    let tMaxY = dir.y === 0 ? Infinity : ((stepY > 0 ? y + 1 - eye.y : eye.y - y) * invY);
-    let tMaxZ = dir.z === 0 ? Infinity : ((stepZ > 0 ? z + 1 - eye.z : eye.z - z) * invZ);
+
+    let tMaxX = dir.x === 0 ? Infinity : (stepX > 0 ? x + 1 - eye.x : eye.x - x) * invX;
+    let tMaxY = dir.y === 0 ? Infinity : (stepY > 0 ? y + 1 - eye.y : eye.y - y) * invY;
+    let tMaxZ = dir.z === 0 ? Infinity : (stepZ > 0 ? z + 1 - eye.z : eye.z - z) * invZ;
+
     let nx = 0;
     let ny = 0;
     let nz = 0;
@@ -264,6 +305,7 @@ export class Game {
         const block = this.world.get(x, y, z);
         if (block !== BLOCK.AIR) return { x, y, z, block, nx, ny, nz };
       }
+
       if (tMaxX < tMaxY && tMaxX < tMaxZ) {
         if (tMaxX > maxDistance) break;
         x += stepX;
@@ -287,6 +329,8 @@ export class Game {
   mine() {
     const hit = this.raycast();
     if (!hit) return;
+
+    // Flowers are not blocks of terrain: breaking one is how you harvest seeds.
     if (hit.block === BLOCK.FLOWER) {
       this.world.set(hit.x, hit.y, hit.z, BLOCK.AIR);
       this.seeds += 2;
@@ -295,10 +339,15 @@ export class Game {
       this.hud.toast('Glowseed harvested');
       return;
     }
+
     const block = hit.block;
     this.world.set(hit.x, hit.y, hit.z, BLOCK.AIR);
-    this.particles.spawn(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5, CHIP_COLORS[block] ?? 0xffffff, { count: 9, rng: this.rngFn });
+    this.particles.spawn(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5, CHIP_COLORS[block] ?? 0xffffff, {
+      count: 9,
+      rng: this.rngFn,
+    });
     this.crumble.disturb(hit.x, hit.y, hit.z);
+
     if (block === BLOCK.CRYSTAL) {
       this.crystals += 1;
       this.sound.crystal();
@@ -312,14 +361,21 @@ export class Game {
   place() {
     const hit = this.raycast();
     if (!hit) return;
+
     const x = hit.x + hit.nx;
     const y = hit.y + hit.ny;
     const z = hit.z + hit.nz;
     if (!this.world.inside(x, y, z)) return;
     if (this.world.get(x, y, z) !== BLOCK.AIR) return;
     if (this.overlapsPlayer(x, y, z)) return;
-    this.world.set(x, y, z, PLACEABLE[this.selected]);
-    this.particles.spawn(x + 0.5, y + 0.5, z + 0.5, CHIP_COLORS[PLACEABLE[this.selected]], { count: 4, rng: this.rngFn, speed: 1.4 });
+
+    const block = PLACEABLE[this.selected];
+    this.world.set(x, y, z, block);
+    this.particles.spawn(x + 0.5, y + 0.5, z + 0.5, CHIP_COLORS[block], {
+      count: 4,
+      rng: this.rngFn,
+      speed: 1.4,
+    });
     this.sound.place();
     this.rebuildDirtyChunks();
   }
@@ -334,16 +390,19 @@ export class Game {
       this.hud.toast('Aim at bare turf');
       return;
     }
+
     const sprout = this.roots.plant(hit.x + hit.nx, hit.y + hit.ny, hit.z + hit.nz);
     if (!sprout) {
       this.hud.toast('Glowseeds take root in turf only');
       return;
     }
+
     this.seeds -= 1;
     this.sound.seed();
     this.hud.toast('Glowseed planted — twenty seconds');
   }
 
+  // Placing must not seal the player inside a block.
   overlapsPlayer(bx, by, bz) {
     const p = this.player.position;
     const half = PLAYER.half;
@@ -351,6 +410,8 @@ export class Game {
       && by + 1 > p.y && by < p.y + PLAYER.height
       && bz + 1 > p.z - half && bz < p.z + half;
   }
+
+  // ------------------------------------------------------------------ events
 
   onRooted(fresh) {
     this.anchored += fresh;
@@ -374,10 +435,8 @@ export class Game {
     this.sound.crumble();
   }
 
-  // ---------------------------------------------------------------- chunks
+  // ------------------------------------------------------------------ meshing
 
-  // A chunk that the crumble has emptied has no solid mesh (and a glow shell may outlive it),
-  // so both halves are optional here; restart would throw otherwise.
   removeChunkMesh(entry) {
     if (entry.solid) {
       this.view.worldGroup.remove(entry.solid);
@@ -392,11 +451,10 @@ export class Game {
   }
 
   rebuildAllChunks() {
-    const size = WORLD.chunk;
-    for (let cx = 0; cx < Math.ceil(WORLD.sx / size); cx += 1) {
-      for (let cz = 0; cz < Math.ceil(WORLD.sz / size); cz += 1) {
-        this.rebuildChunk(cx, cz);
-      }
+    const span = Math.ceil(WORLD.sx / WORLD.chunk);
+    const depth = Math.ceil(WORLD.sz / WORLD.chunk);
+    for (let cx = 0; cx < span; cx += 1) {
+      for (let cz = 0; cz < depth; cz += 1) this.rebuildChunk(cx, cz);
     }
     this.rebuildFlowers();
     this.world.dirty.clear();
@@ -406,8 +464,10 @@ export class Game {
     const key = `${cx},${cz}`;
     const previous = this.chunks.get(key);
     if (previous) this.removeChunkMesh(previous);
+
     const { solid, glow } = buildChunk(this.world, cx, cz);
     const entry = { solid: null, glow: null };
+
     if (solid) {
       entry.solid = new THREE.Mesh(solid, this.view.terrainMaterial);
       entry.solid.matrixAutoUpdate = false;
@@ -424,6 +484,7 @@ export class Game {
     this.chunks.set(key, entry);
   }
 
+  // Only the chunks a change marked dirty get remeshed.
   rebuildDirtyChunks() {
     if (this.world.dirty.size === 0) return;
     const pending = [...this.world.dirty];
@@ -447,7 +508,7 @@ export class Game {
     this.floraGroup.add(this.flowerMesh);
   }
 
-  // ---------------------------------------------------------------- per frame
+  // ------------------------------------------------------------------ frame
 
   syncCamera() {
     const eye = this.player.eye();
@@ -460,10 +521,15 @@ export class Game {
     this.hud.tick(dt);
 
     if (this.state === 'title') {
+      // Slow orbit around the island behind the title text.
       this.time += dt;
       const angle = this.time * 0.05 + 0.6;
-      this.view.camera.position.set(24 + Math.cos(angle) * 40, 36 + Math.sin(this.time * 0.1) * 2, 24 + Math.sin(angle) * 40);
-      this.view.camera.lookAt(24, 19, 24);
+      this.view.camera.position.set(
+        WORLD.sx / 2 + Math.cos(angle) * 40,
+        36 + Math.sin(this.time * 0.1) * 2,
+        WORLD.sz / 2 + Math.sin(angle) * 40,
+      );
+      this.view.camera.lookAt(WORLD.sx / 2, 19, WORLD.sz / 2);
       this.view.update(dt, this.time);
       return;
     }
@@ -484,10 +550,11 @@ export class Game {
     this.player.update(dt, { forward, strafe }, jump, sprint);
     this.syncCamera();
 
+    // Holding the button keeps mining, throttled to a steady rhythm.
     this.miningCooldown -= dt;
     if (this.input.mineHeld && this.miningCooldown <= 0) {
       this.mine();
-      this.miningCooldown = 0.24;
+      this.miningCooldown = MINE_REPEAT;
     }
 
     this.roots.update(dt);
@@ -501,10 +568,10 @@ export class Game {
     if (hit) {
       this.highlight.visible = true;
       this.highlight.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
-      this.lastTarget = BLOCKS[hit.block]?.name ?? '';
+      this.targetName = BLOCKS[hit.block]?.name ?? '';
     } else {
       this.highlight.visible = false;
-      this.lastTarget = '';
+      this.targetName = '';
     }
 
     this.hud.update({
@@ -513,7 +580,7 @@ export class Game {
       integrity: this.world.integrity(),
       seconds: this.time,
       selected: this.selected,
-      targetName: this.lastTarget,
+      targetName: this.targetName,
     });
 
     if (this.player.position.y < -14) {
@@ -523,6 +590,7 @@ export class Game {
     } else if (this.crystals >= WORLD.crystalsToWin && !this.stabilized) {
       this.win();
     }
+
     this.input.endFrame();
   }
 

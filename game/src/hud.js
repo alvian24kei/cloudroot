@@ -1,54 +1,79 @@
-// The heads-up display: crystals, glowseeds, the island integrity bar, the clock,
-// the crosshair target and the block hotbar. DOM only, so the render loop stays cheap:
-// every field is compared against the last value and touched only when it changes.
+// hud.js — the readout over the game.
+//
+// Plain DOM, drawn once and then patched: every value is compared with the last one it
+// showed, so a steady frame touches nothing. The hotbar icons are cut straight out of the
+// block atlas, which keeps the HUD and the world using the same art.
 
-import { BLOCKS, PLACEABLE, TILE } from './config.js';
+import { BLOCK, BLOCKS, PLACEABLE, TILE } from './config.js';
 
-const SLOT_TILE = {
-  1: TILE.GRASS_SIDE,
-  2: TILE.DIRT,
-  3: TILE.STONE,
-  4: TILE.PLANKS,
-  5: TILE.CRYSTAL,
-};
+// Which atlas tile represents each hotbar slot. Explicit, so reordering PLACEABLE or the
+// block ids can never silently put the wrong icon in a slot.
+const SLOT_TILE = new Map([
+  [BLOCK.GRASS, TILE.GRASS_SIDE],
+  [BLOCK.DIRT, TILE.DIRT],
+  [BLOCK.STONE, TILE.STONE],
+  [BLOCK.PLANKS, TILE.PLANKS],
+  [BLOCK.CRYSTAL, TILE.CRYSTAL],
+]);
+
+const ATLAS_COLS = 8;
+const ATLAS_TILE = 16;
 
 export class Hud {
   constructor(atlasCanvas) {
     this.atlas = atlasCanvas;
+    this.root = document.getElementById('hud');
     this.crystals = document.getElementById('crystals');
     this.seeds = document.getElementById('seeds');
     this.integrity = document.getElementById('integrity');
-    this.fill = document.getElementById('integrity-fill');
+    this.integrityFill = document.getElementById('integrity-fill');
     this.timer = document.getElementById('timer');
     this.target = document.getElementById('target');
     this.hotbar = document.getElementById('hotbar');
     this.toastEl = document.getElementById('toast');
-    this.root = document.getElementById('hud');
+
     this.slots = [];
     this.toastTimer = 0;
-    this.last = {};
+    this.shown = { crystals: -1, seeds: -1, percent: -1, seconds: -1, selected: -1, target: null };
+
     this.buildHotbar();
   }
 
   buildHotbar() {
     this.hotbar.innerHTML = '';
+    this.slots = [];
+
     PLACEABLE.forEach((block, index) => {
       const slot = document.createElement('div');
       slot.className = 'slot';
-      const num = document.createElement('span');
-      num.className = 'num';
-      num.textContent = String(index + 1);
-      const canvas = document.createElement('canvas');
-      canvas.width = 32;
-      canvas.height = 32;
-      const g = canvas.getContext('2d');
+
+      const number = document.createElement('span');
+      number.className = 'num';
+      number.textContent = String(index + 1);
+
+      const icon = document.createElement('canvas');
+      icon.width = 32;
+      icon.height = 32;
+      const g = icon.getContext('2d');
       g.imageSmoothingEnabled = false;
-      const tile = SLOT_TILE[block] ?? TILE.STONE;
-      g.drawImage(this.atlas, (tile % 8) * 16, Math.floor(tile / 8) * 16, 16, 16, 0, 0, 32, 32);
-      const name = document.createElement('span');
-      name.className = 'name';
-      name.textContent = BLOCKS[block].name;
-      slot.append(num, canvas, name);
+      const tile = SLOT_TILE.get(block) ?? TILE.STONE;
+      g.drawImage(
+        this.atlas,
+        (tile % ATLAS_COLS) * ATLAS_TILE,
+        Math.floor(tile / ATLAS_COLS) * ATLAS_TILE,
+        ATLAS_TILE,
+        ATLAS_TILE,
+        0,
+        0,
+        32,
+        32,
+      );
+
+      const label = document.createElement('span');
+      label.className = 'name';
+      label.textContent = BLOCKS[block].name;
+
+      slot.append(number, icon, label);
       this.hotbar.append(slot);
       this.slots.push(slot);
     });
@@ -59,37 +84,41 @@ export class Hud {
   }
 
   update({ crystals, seeds, integrity, seconds, selected, targetName }) {
-    if (this.last.crystals !== crystals) {
+    if (this.shown.crystals !== crystals) {
       this.crystals.textContent = String(crystals);
-      this.last.crystals = crystals;
+      this.shown.crystals = crystals;
     }
-    if (this.last.seeds !== seeds) {
+    if (this.shown.seeds !== seeds) {
       this.seeds.textContent = String(seeds);
-      this.last.seeds = seeds;
+      this.shown.seeds = seeds;
     }
+
     const percent = Math.max(0, Math.min(100, Math.round(integrity * 100)));
-    if (this.last.percent !== percent) {
+    if (this.shown.percent !== percent) {
       this.integrity.textContent = `${percent}%`;
-      this.fill.style.width = `${percent}%`;
-      this.fill.classList.toggle('warn', percent <= 55 && percent > 25);
-      this.fill.classList.toggle('critical', percent <= 25);
-      this.last.percent = percent;
+      this.integrityFill.style.width = `${percent}%`;
+      this.integrityFill.classList.toggle('warn', percent <= 55 && percent > 25);
+      this.integrityFill.classList.toggle('critical', percent <= 25);
+      this.shown.percent = percent;
     }
-    const clock = this.last.seconds !== Math.floor(seconds);
-    if (clock) {
-      const minutes = Math.floor(seconds / 60);
-      const rest = Math.floor(seconds % 60);
-      this.timer.innerHTML = `${minutes}:${String(rest).padStart(2, '0')}<small>elapsed</small>`;
-      this.last.seconds = Math.floor(seconds);
+
+    const wholeSeconds = Math.floor(seconds);
+    if (this.shown.seconds !== wholeSeconds) {
+      const minutes = Math.floor(wholeSeconds / 60);
+      const rest = String(wholeSeconds % 60).padStart(2, '0');
+      this.timer.innerHTML = `${minutes}:${rest}<small>elapsed</small>`;
+      this.shown.seconds = wholeSeconds;
     }
-    if (this.last.selected !== selected) {
+
+    if (this.shown.selected !== selected) {
       this.slots.forEach((slot, index) => slot.classList.toggle('active', index === selected));
-      this.last.selected = selected;
+      this.shown.selected = selected;
     }
+
     const target = targetName || '';
-    if (this.last.target !== target) {
+    if (this.shown.target !== target) {
       this.target.textContent = target;
-      this.last.target = target;
+      this.shown.target = target;
     }
   }
 
@@ -99,10 +128,10 @@ export class Hud {
     this.toastTimer = 2.4;
   }
 
+  // Called every frame; only does work while a toast is on screen.
   tick(dt) {
-    if (this.toastTimer > 0) {
-      this.toastTimer -= dt;
-      if (this.toastTimer <= 0) this.toastEl.classList.remove('show');
-    }
+    if (this.toastTimer <= 0) return;
+    this.toastTimer -= dt;
+    if (this.toastTimer <= 0) this.toastEl.classList.remove('show');
   }
 }
