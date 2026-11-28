@@ -1,8 +1,8 @@
 # Cloudroot
 
 [![Make Minecraft bounty](https://make.fun/badge/make-minecraft-01.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
-[![Leaderboard rank](https://make.fun/badge/make-minecraft-01/rank.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01#leaderboard)
-[![Reward](https://make.fun/badge/make-minecraft-01/reward.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
+[![Leaderboard rank](https://make.fun/badge/make-minecraft-01/alvian24kei/cloudroot/rank.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01#leaderboard)
+[![Reward](https://make.fun/badge/make-minecraft-01/alvian24kei/cloudroot/reward.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
 
 A first-person voxel sandbox on a floating island that is coming apart at the rim.
 Mine its crystals, plant glowseeds in the turf, and grow root trees that hold the ground
