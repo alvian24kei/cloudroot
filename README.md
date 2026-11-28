@@ -71,10 +71,10 @@ This copies `game/` and `screenshots/` to the output directory and writes `dossi
 ## How it is built
 
 - `game/src/world.js` — seeded island generation, crystal veins, flowers, anchoring, integrity.
-- `game/src/mesher.js` — chunk geometry merged per face with culled neighbour faces and UVs from the atlas.
+- `game/src/mesher.js` — chunk geometry merged per face, with culled neighbour faces and UVs from the atlas.
 - `game/src/crumble.js` — the three-stage rim decay and its column collapses.
 - `game/src/roots.js` — glowseeds, growth and the anchoring radius.
-- `game/src/game.js` — state machine, mining, placing, scoring, the loop.
+- `game/src/game.js` — the state machine, mining, placing, scoring and the loop.
 - `game/src/render.js`, `textures.js`, `particles.js`, `audio.js` — look and feel.
 - `game/src/shots.js` — deterministic screenshot scenes driven by the real rules.
 - `game/src/player.js`, `input.js`, `hud.js`, `screens.js`, `config.js` — the rest.
