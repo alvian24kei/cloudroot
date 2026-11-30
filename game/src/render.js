@@ -1,214 +1,337 @@
-// render.js — the sky the island hangs in.
+// render.js — the sky Cloudroot hangs in, and the mood of the hour.
 //
-// Owns the WebGL renderer, the camera and the shared materials, and warms the whole
-// palette toward sunset as the island loses integrity. Sky is a gradient dome, the sun a
-// soft additive sprite, the clouds a drifting ring of boxes below the island. No textures
-// are loaded; the block atlas is painted by textures.js.
+// Owns the renderer, the camera, the shared chunk materials and three palettes: clear
+// morning, sunset, and a short fall into night. As island integrity drops the sky, fog,
+// sun and lights slide from the first toward the second, and under a quarter integrity
+// into the third — so the island's health is something the player can see, not only read.
+//
+// The dome is a gradient sphere; the sun and moon are additive sprites; clouds are a
+// drifting belt of boxes far below the rim; stars fade in at nightfall. No asset is ever
+// loaded: the block atlas is painted at load.
 
 import * as THREE from '../vendor/three.module.min.js';
 import { SKY } from './config.js';
 import { createAtlasTexture } from './textures.js';
+import { voxelHash } from './random.js';
 
-const SKY_VERTEX = /* glsl */ `
-varying vec3 vWorld;
+const DOME_VERTEX = /* glsl */ `
+varying vec3 skyRay;
 void main() {
-  vWorld = position;
+  skyRay = position;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }
 `;
 
-const SKY_FRAGMENT = /* glsl */ `
-uniform vec3 topColor;
-uniform vec3 bottomColor;
-varying vec3 vWorld;
+const DOME_FRAGMENT = /* glsl */ `
+uniform vec3 high;
+uniform vec3 low;
+uniform vec3 band;
+varying vec3 skyRay;
+
 void main() {
-  // Two-stop vertical gradient, softened around the horizon.
-  float h = normalize(vWorld).y;
-  float t = smoothstep(-0.18, 0.62, h);
-  gl_FragColor = vec4(mix(bottomColor, topColor, t), 1.0);
+  float height = normalize(skyRay).y;
+  float lift = smoothstep(-0.34, 0.6, height);
+  vec3 colour = mix(low, high, lift);
+  float glow = exp(-pow((height - 0.04) * 4.2, 2.0));
+  colour = mix(colour, band, glow * 0.3);
+  gl_FragColor = vec4(colour, 1.0);
 }
 `;
 
-function makeSunTexture() {
+// A round, soft light: the sun, the moon, and the Feather's glow all use this shape.
+function softDisc(inner, outer) {
   const canvas = document.createElement('canvas');
   canvas.width = 128;
   canvas.height = 128;
-  const g = canvas.getContext('2d');
-  const gradient = g.createRadialGradient(64, 64, 4, 64, 64, 64);
-  gradient.addColorStop(0, 'rgba(255,255,245,1)');
-  gradient.addColorStop(0.22, 'rgba(255,244,205,0.95)');
-  gradient.addColorStop(0.55, 'rgba(255,214,150,0.32)');
-  gradient.addColorStop(1, 'rgba(255,200,140,0)');
-  g.fillStyle = gradient;
-  g.fillRect(0, 0, 128, 128);
+  const ctx = canvas.getContext('2d');
+  const disc = ctx.createRadialGradient(64, 64, 3, 64, 64, 63);
+  disc.addColorStop(0, inner);
+  disc.addColorStop(0.22, 'rgba(255,246,212,0.92)');
+  disc.addColorStop(0.52, 'rgba(255,218,158,0.32)');
+  disc.addColorStop(1, outer);
+  ctx.fillStyle = disc;
+  ctx.fillRect(0, 0, 128, 128);
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   return texture;
 }
 
-// A ring of puffy boxes well below the island, so looking down over the rim shows sky
-// and weather rather than an empty void.
-function makeClouds() {
+// A belt of puffs well under the island: looking over the rim should find weather, not a
+// hole in the world.
+function weatherBelt() {
   const group = new THREE.Group();
-  const material = new THREE.MeshBasicMaterial({ color: 0xf4fbff, transparent: true, opacity: 0.72, fog: true });
+  const material = new THREE.MeshBasicMaterial({
+    color: 0xf4faff, transparent: true, opacity: 0.68, fog: true,
+  });
   const box = new THREE.BoxGeometry(1, 1, 1);
 
-  let state = 1337;
-  const rand = () => {
-    state = (state * 1664525 + 1013904223) % 4294967296;
-    return state / 4294967296;
-  };
+  for (let cluster = 0; cluster < 20; cluster += 1) {
+    const angle = cluster * 0.31 + voxelHash(cluster, 3, 7) * 0.38;
+    const spread = 50 + voxelHash(cluster, 0, 1) * 140;
+    const cx = Math.cos(angle) * spread;
+    const cz = Math.sin(angle) * spread;
+    const cy = -12 + voxelHash(cluster, 9, 2) * 8;
+    const puffs = 2 + Math.floor(voxelHash(cluster, 5, 5) * 4);
 
-  for (let cluster = 0; cluster < 16; cluster += 1) {
-    const angle = rand() * Math.PI * 2;
-    const distance = 55 + rand() * 120;
-    const baseX = Math.cos(angle) * distance;
-    const baseZ = Math.sin(angle) * distance;
-    const baseY = -6 + rand() * 5;
-    const puffs = 2 + Math.floor(rand() * 3);
-
-    for (let p = 0; p < puffs; p += 1) {
-      const puff = new THREE.Mesh(box, material);
-      puff.scale.set(4 + rand() * 7, 1.2 + rand() * 1.8, 4 + rand() * 6);
-      puff.position.set(
-        baseX + (rand() - 0.5) * 12,
-        baseY + (rand() - 0.5) * 2.4,
-        baseZ + (rand() - 0.5) * 12,
+    for (let puff = 0; puff < puffs; puff += 1) {
+      const mesh = new THREE.Mesh(box, material);
+      mesh.scale.set(
+        4 + voxelHash(cluster, puff, 11) * 9,
+        1.1 + voxelHash(cluster, puff, 12) * 2,
+        4 + voxelHash(cluster, puff, 13) * 8,
       );
-      group.add(puff);
+      mesh.position.set(
+        cx + (voxelHash(cluster, puff, 21) - 0.5) * 15,
+        cy + (voxelHash(cluster, puff, 22) - 0.5) * 3,
+        cz + (voxelHash(cluster, puff, 23) - 0.5) * 15,
+      );
+      group.add(mesh);
     }
   }
+  return { group, material };
+}
 
-  group.position.y = 2;
-  return group;
+function starField() {
+  const count = 520;
+  const positions = new Float32Array(count * 3);
+  for (let star = 0; star < count; star += 1) {
+    // Only the upper hemisphere: stars below the horizon would show through the island.
+    const theta = voxelHash(star, 1, 2) * Math.PI * 2;
+    const y = 0.04 + voxelHash(star, 3, 4) * 0.95;
+    const flat = Math.sqrt(1 - y * y);
+    positions[star * 3] = Math.cos(theta) * flat * 470;
+    positions[star * 3 + 1] = y * 470;
+    positions[star * 3 + 2] = Math.sin(theta) * flat * 470;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({
+    color: 0xe2ebff,
+    size: 2,
+    sizeAttenuation: false,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    fog: false,
+  });
+  const points = new THREE.Points(geometry, material);
+  points.frustumCulled = false;
+  return { points, material };
 }
 
 export class View {
   constructor(canvas) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    // Cap the pixel ratio: a HiDPI screen should not pay for four times the fragments.
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.Fog(SKY.fog, 55, 210);
+    this.scene.fog = new THREE.Fog(SKY.day.fog, 58, 230);
 
     this.camera = new THREE.PerspectiveCamera(72, 16 / 9, 0.08, 900);
     this.camera.rotation.order = 'YXZ';
 
-    // ---- sky dome
     this.skyUniforms = {
-      topColor: { value: new THREE.Color(SKY.high) },
-      bottomColor: { value: new THREE.Color(SKY.low) },
+      high: { value: new THREE.Color(SKY.day.top) },
+      low: { value: new THREE.Color(SKY.day.bottom) },
+      band: { value: new THREE.Color(0xeaf6ff) },
     };
-    this.sky = new THREE.Mesh(
-      new THREE.SphereGeometry(520, 24, 16),
+    this.dome = new THREE.Mesh(
+      new THREE.SphereGeometry(520, 30, 18),
       new THREE.ShaderMaterial({
         uniforms: this.skyUniforms,
-        vertexShader: SKY_VERTEX,
-        fragmentShader: SKY_FRAGMENT,
+        vertexShader: DOME_VERTEX,
+        fragmentShader: DOME_FRAGMENT,
         side: THREE.BackSide,
         depthWrite: false,
         fog: false,
       }),
     );
-    this.sky.frustumCulled = false;
-    this.scene.add(this.sky);
+    this.dome.frustumCulled = false;
+    this.scene.add(this.dome);
 
-    // ---- sun
-    this.sunSprite = new THREE.Sprite(
-      new THREE.SpriteMaterial({
-        map: makeSunTexture(),
-        color: SKY.sun,
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-        fog: false,
-      }),
-    );
-    this.sunSprite.scale.set(150, 150, 1);
-    this.sunSprite.position.set(190, 170, -230);
-    this.scene.add(this.sunSprite);
+    this.sun = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: softDisc('rgba(255,255,246,1)', 'rgba(255,198,138,0)'),
+      color: SKY.day.sun,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      fog: false,
+    }));
+    this.sun.scale.set(165, 165, 1);
+    this.sun.position.set(-215, 168, -238);
+    this.scene.add(this.sun);
 
-    // ---- light: cool sky bounce, warm key, a little ambient so undersides keep detail
-    this.hemi = new THREE.HemisphereLight(0xd8f0ff, 0x4a3b2a, 0.5);
+    this.moon = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: softDisc('rgba(248,252,255,1)', 'rgba(180,205,255,0)'),
+      color: 0xd6e4ff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      fog: false,
+    }));
+    this.moon.scale.set(92, 92, 1);
+    this.moon.position.set(198, 182, 226);
+    this.scene.add(this.moon);
+
+    const stars = starField();
+    this.stars = stars.points;
+    this.starMaterial = stars.material;
+    this.scene.add(this.stars);
+
+    this.hemi = new THREE.HemisphereLight(SKY.day.hemiSky, SKY.day.hemiGround, SKY.day.hemi);
     this.scene.add(this.hemi);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff1d2, 1.0);
-    this.sunLight.position.set(60, 110, 35);
-    this.scene.add(this.sunLight);
+    this.key = new THREE.DirectionalLight(0xfff2d6, SKY.day.key);
+    this.key.position.set(-55, 110, 40);
+    this.scene.add(this.key);
 
-    this.ambient = new THREE.AmbientLight(0x9fc7e8, 0.16);
-    this.scene.add(this.ambient);
+    this.fill = new THREE.AmbientLight(0xa3cbe9, 0.16);
+    this.scene.add(this.fill);
 
-    this.clouds = makeClouds();
+    const belt = weatherBelt();
+    this.clouds = belt.group;
+    this.cloudMaterial = belt.material;
     this.scene.add(this.clouds);
 
-    // ---- materials shared by every chunk
-    const atlas = createAtlasTexture(THREE);
-    this.terrainMaterial = new THREE.MeshLambertMaterial({ map: atlas, vertexColors: true });
-    this.glowMaterial = new THREE.MeshBasicMaterial({
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.16,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      fog: false,
+    this.atlas = createAtlasTexture(THREE);
+
+    this.terrainMaterial = new THREE.MeshLambertMaterial({
+      map: this.atlas, vertexColors: true,
+    });
+    this.heldMaterial = new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.2,
+      blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+    });
+    this.dyingMaterial = new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.5,
+      blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+    });
+    this.sunMaterial = new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.24,
+      blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, fog: false,
     });
     this.flowerMaterial = new THREE.MeshBasicMaterial({
-      map: atlas,
-      transparent: true,
-      alphaTest: 0.35,
-      side: THREE.DoubleSide,
-      fog: true,
+      map: this.atlas, transparent: true, alphaTest: 0.35,
+      side: THREE.DoubleSide, fog: true,
     });
 
     this.worldGroup = new THREE.Group();
     this.scene.add(this.worldGroup);
 
-    // ---- palette scratch for the sunset blend
-    this.dayHigh = new THREE.Color(SKY.high);
-    this.dayLow = new THREE.Color(SKY.low);
-    this.dayFog = new THREE.Color(SKY.fog);
-    this.daySun = new THREE.Color(SKY.sun);
-    this.duskHigh = new THREE.Color(SKY.sunsetHigh);
-    this.duskLow = new THREE.Color(SKY.sunsetLow);
-    this.duskFog = new THREE.Color(SKY.sunsetFog);
-    this.duskSun = new THREE.Color(SKY.sunsetSun);
-    this.ember = new THREE.Color(1, 0.82, 0.72);
-    this.scratch = new THREE.Color();
-    this.warmth = 0;
+    this.palettes = {
+      day: {
+        top: new THREE.Color(SKY.day.top),
+        bottom: new THREE.Color(SKY.day.bottom),
+        fog: new THREE.Color(SKY.day.fog),
+        sun: new THREE.Color(SKY.day.sun),
+        hemiSky: new THREE.Color(SKY.day.hemiSky),
+        hemiGround: new THREE.Color(SKY.day.hemiGround),
+        cloud: new THREE.Color(0xf2f9ff),
+      },
+      dusk: {
+        top: new THREE.Color(SKY.dusk.top),
+        bottom: new THREE.Color(SKY.dusk.bottom),
+        fog: new THREE.Color(SKY.dusk.fog),
+        sun: new THREE.Color(SKY.dusk.sun),
+        hemiSky: new THREE.Color(SKY.dusk.hemiSky),
+        hemiGround: new THREE.Color(SKY.dusk.hemiGround),
+        cloud: new THREE.Color(0xffb98c),
+      },
+      night: {
+        top: new THREE.Color(SKY.night.top),
+        bottom: new THREE.Color(SKY.night.bottom),
+        fog: new THREE.Color(SKY.night.fog),
+        sun: new THREE.Color(SKY.night.sun),
+        hemiSky: new THREE.Color(SKY.night.hemiSky),
+        hemiGround: new THREE.Color(SKY.night.hemiGround),
+        cloud: new THREE.Color(0x5c6a92),
+      },
+    };
 
+    // Reusable colour slots: setIntegrity runs every frame, and creating nine THREE.Color
+    // objects per frame is garbage the renderer does not need.
+    this.mixed = {
+      top: new THREE.Color(), bottom: new THREE.Color(), fog: new THREE.Color(),
+      sun: new THREE.Color(), hemiSky: new THREE.Color(), hemiGround: new THREE.Color(),
+      cloud: new THREE.Color(),
+    };
+    this.lastIntegrity = -2;
+    this.mood = 0;
+    this.night = 0;
     this.resize();
   }
 
   resize() {
-    const width = window.innerWidth;
+    const width = Math.max(1, window.innerWidth);
     const height = Math.max(1, window.innerHeight);
     this.renderer.setSize(width, height, false);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
   }
 
-  // integrity 1 = a healthy blue morning; 0 = the island's last orange hour.
-  setIntegrity(integrity) {
-    const warmth = 1 - Math.max(0, Math.min(1, integrity));
-    this.warmth = warmth;
-
-    this.skyUniforms.topColor.value.lerpColors(this.dayHigh, this.duskHigh, warmth * 0.9);
-    this.skyUniforms.bottomColor.value.lerpColors(this.dayLow, this.duskLow, warmth * 0.9);
-    this.skyUniforms.bottomColor.value.lerp(this.scratch.setRGB(1, 0.82, 0.72), warmth * 0.25);
-
-    this.scene.fog.color.lerpColors(this.dayFog, this.duskFog, warmth * 0.85);
-    this.sunLight.color.lerpColors(this.daySun, this.duskSun, warmth);
-    this.sunLight.intensity = 1.0 - warmth * 0.3;
-    this.hemi.intensity = 0.5 - warmth * 0.18;
-    this.sunSprite.material.color.lerpColors(this.daySun, this.duskSun, warmth);
+  // Blend one named colour from morning through sunset into night, in place.
+  mix(key, duskWeight, nightWeight) {
+    const { day, dusk, night } = this.palettes;
+    return this.mixed[key].copy(day[key])
+      .lerp(dusk[key], duskWeight)
+      .lerp(night[key], nightWeight);
   }
 
-  update(dt, elapsed) {
+  // integrity: 1 is a clear morning, 0 is the island's last hour under stars.
+  setIntegrity(integrity) {
+    const clamped = Math.max(0, Math.min(1, integrity));
+    // Integrity is a ratio of thousands of blocks, so most frames change nothing.
+    if (Math.abs(clamped - this.lastIntegrity) < 0.0015) return;
+    this.lastIntegrity = clamped;
+
+    const wear = 1 - clamped;
+    const duskWeight = Math.min(1, wear / 0.66);
+    const nightWeight = Math.max(0, Math.min(1, (wear - 0.7) / 0.3));
+    this.mood = wear;
+    this.night = nightWeight;
+
+    const top = this.mix('top', duskWeight, nightWeight);
+    const bottom = this.mix('bottom', duskWeight, nightWeight);
+    const fog = this.mix('fog', duskWeight, nightWeight);
+    const sun = this.mix('sun', duskWeight, nightWeight);
+    const hemiSky = this.mix('hemiSky', duskWeight, nightWeight);
+    const hemiGround = this.mix('hemiGround', duskWeight, nightWeight);
+    const cloud = this.mix('cloud', duskWeight, nightWeight);
+
+    this.skyUniforms.high.value.copy(top);
+    this.skyUniforms.low.value.copy(bottom);
+    this.skyUniforms.band.value.copy(sun);
+
+    this.scene.fog.color.copy(fog);
+    this.scene.fog.near = 58 - nightWeight * 22;
+    this.scene.fog.far = 230 - nightWeight * 70;
+
+    this.key.color.copy(sun);
+    this.key.intensity = 1.0 - duskWeight * 0.26 - nightWeight * 0.4;
+    this.hemi.color.copy(hemiSky);
+    this.hemi.groundColor.copy(hemiGround);
+    this.hemi.intensity = 0.52 - duskWeight * 0.18 - nightWeight * 0.14;
+    this.sun.material.color.copy(sun);
+    this.sun.material.opacity = 1 - nightWeight * 0.9;
+    this.cloudMaterial.color.copy(cloud);
+    this.cloudMaterial.opacity = 0.68 - nightWeight * 0.24;
+
+    this.starMaterial.opacity = nightWeight * 0.95;
+    this.stars.visible = nightWeight > 0.01;
+    this.moon.material.opacity = nightWeight * 0.9;
+  }
+
+  tick(dt, time) {
     this.clouds.rotation.y += dt * 0.006;
-    this.clouds.position.y = 12 + Math.sin(elapsed * 0.12) * 1.6;
+    this.clouds.position.y = 13 + Math.sin(time * 0.1) * 1.9;
+    // A slow heartbeat on the ember shells, so dying ground reads as alive.
+    this.dyingMaterial.opacity = 0.5 + Math.sin(time * 5.2) * 0.13;
   }
 
   render() {

@@ -1,144 +1,195 @@
-// world.js — the island itself.
+// world.js — the floating island as plain data.
 //
-// One flat Uint8Array holds block ids; two parallel arrays hold the two extra facts the
-// crumble needs: whether a cell is anchored by a root tree, and which decay stage a
-// crumbling column has reached. index = (y * sz + z) * sx + x throughout.
+// Blocks, tree claims and decay stages each live in one Uint8Array over the same grid.
+// The island also owns the per-column rim radii the decay compares against, the counters
+// integrity is computed from, and the set of 16x16 mesh tiles a change has dirtied.
 //
-// The world also owns the counters that integrity is derived from, and the set of
-// chunks that changed, which is what keeps meshing incremental.
+// A write is never just a write: it updates the ground counters, drops a stale claim or
+// crack, and queues every mesh tile whose faces can see the changed cell — including the
+// neighbouring tile when the cell sits on a chunk seam.
 
 import { WORLD, BLOCK, BLOCKS } from './config.js';
-import { makeRng, fbm2 } from './random.js';
+import { makeRng, coastNoise, keelNoise } from './random.js';
 
-const { sx, sy, sz, surface } = WORLD;
+const NX = WORLD.sx;
+const NY = WORLD.sy;
+const NZ = WORLD.sz;
+const CHUNK = WORLD.chunk;
+const TILES_X = Math.ceil(NX / CHUNK);
+const TILES_Z = Math.ceil(NZ / CHUNK);
+const CX = NX / 2;
+const CZ = NZ / 2;
 
 export class World {
-  constructor(seed) {
+  constructor(seed = WORLD.seed) {
     this.seed = seed;
-    this.data = new Uint8Array(sx * sy * sz);
-    this.anchored = new Uint8Array(sx * sy * sz);
-    this.stage = new Uint8Array(sx * sy * sz);
+    this.blocks = new Uint8Array(NX * NY * NZ);
+    this.claimed = new Uint8Array(NX * NY * NZ);
+    this.cracks = new Uint8Array(NX * NY * NZ);       // 0 intact, 1 worn, 2 burning
+    this.rim = new Float32Array(NX * NZ);             // coast radius per column
+    this.dirty = new Set();                           // "cx,cz" mesh tiles
     this.groundCount = 0;
-    this.anchoredCount = 0;
-    this.initialGround = 0;
-    this.dirty = new Set();
-    this.rim = new Float32Array(sx * sz); // per-column rim radius, used by the crumble
+    this.claimedCount = 0;
+    this.startGround = 0;
+
     this.generate();
-    this.initialGround = this.groundCount;
+    this.startGround = this.groundCount;
+    this.dirty.clear();
   }
 
-  // ------------------------------------------------------------- addressing
+  // ---------------------------------------------------------------- addressing
 
-  index(x, y, z) {
-    return (y * sz + z) * sx + x;
+  slot(x, y, z) {
+    return x + NX * (z + NZ * y);
   }
 
   inside(x, y, z) {
-    return x >= 0 && y >= 0 && z >= 0 && x < sx && y < sy && z < sz;
+    return x >= 0 && y >= 0 && z >= 0 && x < NX && y < NY && z < NZ;
   }
 
-  // ------------------------------------------------------------- reading
+  tileOf(x, z) {
+    return `${Math.floor(x / CHUNK)},${Math.floor(z / CHUNK)}`;
+  }
+
+  // A cell on a tile edge is visible from the tile beside it too.
+  markDirty(x, z) {
+    const cx = Math.floor(x / CHUNK);
+    const cz = Math.floor(z / CHUNK);
+    this.dirty.add(`${cx},${cz}`);
+    if (x % CHUNK === 0 && cx > 0) this.dirty.add(`${cx - 1},${cz}`);
+    if (x % CHUNK === CHUNK - 1 && cx < TILES_X - 1) this.dirty.add(`${cx + 1},${cz}`);
+    if (z % CHUNK === 0 && cz > 0) this.dirty.add(`${cx},${cz - 1}`);
+    if (z % CHUNK === CHUNK - 1 && cz < TILES_Z - 1) this.dirty.add(`${cx},${cz + 1}`);
+  }
+
+  // ---------------------------------------------------------------- reading
 
   get(x, y, z) {
-    return this.inside(x, y, z) ? this.data[this.index(x, y, z)] : BLOCK.AIR;
+    if (!this.inside(x, y, z)) return BLOCK.AIR;
+    return this.blocks[this.slot(x, y, z)];
   }
 
-  isSolid(x, y, z) {
-    const block = this.get(x, y, z);
-    return block !== BLOCK.AIR && BLOCKS[block].solid === true;
+  // Collision's only question: does this cell stop a body?
+  solid(x, y, z) {
+    if (!this.inside(x, y, z)) return false;
+    return BLOCKS[this.blocks[this.slot(x, y, z)]]?.solid === true;
   }
 
-  // Opaque means "hides the face of its neighbour": flowers are drawn as cutouts.
-  isOpaque(x, y, z) {
-    const block = this.get(x, y, z);
-    return block !== BLOCK.AIR && block !== BLOCK.FLOWER;
+  // Meshing's question: does this cell hide the face looking at it?
+  hides(x, y, z) {
+    if (!this.inside(x, y, z)) return false;
+    const kind = this.blocks[this.slot(x, y, z)];
+    return kind !== BLOCK.AIR && kind !== BLOCK.FLOWER;
+  }
+
+  isGround(x, y, z) {
+    if (!this.inside(x, y, z)) return false;
+    return BLOCKS[this.blocks[this.slot(x, y, z)]]?.ground === true;
   }
 
   isAnchored(x, y, z) {
-    return this.inside(x, y, z) && this.anchored[this.index(x, y, z)] === 1;
+    return this.inside(x, y, z) && this.claimed[this.slot(x, y, z)] === 1;
   }
 
   stageAt(x, y, z) {
-    return this.inside(x, y, z) ? this.stage[this.index(x, y, z)] : 0;
+    return this.inside(x, y, z) ? this.cracks[this.slot(x, y, z)] : 0;
   }
+
+  // ---------------------------------------------------------------- writing
 
   setStage(x, y, z, stage) {
-    if (this.inside(x, y, z)) this.stage[this.index(x, y, z)] = stage;
-  }
-
-  markDirty(x, z) {
-    this.dirty.add(`${Math.floor(x / WORLD.chunk)},${Math.floor(z / WORLD.chunk)}`);
-  }
-
-  // ------------------------------------------------------------- writing
-
-  // The single write path. Keeps ground/anchored counters and the dirty set in step,
-  // and clears any decay state that belonged to the old block.
-  set(x, y, z, block) {
     if (!this.inside(x, y, z)) return;
-    const i = this.index(x, y, z);
-    const previous = this.data[i];
-    if (previous === block) return;
-
-    const wasGround = previous !== BLOCK.AIR && BLOCKS[previous].ground === true;
-    const nowGround = block !== BLOCK.AIR && BLOCKS[block].ground === true;
-    if (wasGround && !nowGround) {
-      this.groundCount -= 1;
-      if (this.anchored[i] === 1) this.anchoredCount -= 1;
-    } else if (!wasGround && nowGround) {
-      this.groundCount += 1;
-    }
-
-    this.anchored[i] = 0;
-    this.stage[i] = 0;
-    this.data[i] = block;
+    const i = this.slot(x, y, z);
+    if (this.cracks[i] === stage) return;
+    this.cracks[i] = stage;
     this.markDirty(x, z);
   }
 
-  // ------------------------------------------------------------- queries
+  // Every write goes through set(). Returns true when the cell actually changed.
+  set(x, y, z, kind) {
+    if (!this.inside(x, y, z)) return false;
+    const i = this.slot(x, y, z);
+    const before = this.blocks[i];
+    if (before === kind) return false;
 
+    const wasGround = BLOCKS[before]?.ground === true;
+    const isGround = BLOCKS[kind]?.ground === true;
+    if (wasGround !== isGround) this.groundCount += isGround ? 1 : -1;
+    // A replaced cell loses its claim whatever the new block is. Ground swapped for other
+    // ground still has to release the old claim, or the held counter drifts upward.
+    if (this.claimed[i] === 1) this.claimedCount -= 1;
+
+    this.blocks[i] = kind;
+    this.claimed[i] = 0;
+    this.cracks[i] = 0;
+    this.markDirty(x, z);
+    return true;
+  }
+
+  // ---------------------------------------------------------------- column queries
+
+  topAny(x, z) {
+    if (x < 0 || z < 0 || x >= NX || z >= NZ) return -1;
+    for (let y = NY - 1; y >= 0; y -= 1) {
+      if (this.blocks[this.slot(x, y, z)] !== BLOCK.AIR) return y;
+    }
+    return -1;
+  }
+
+  // The highest solid cell: where the body would stand.
   topSolid(x, z) {
-    for (let y = sy - 1; y >= 0; y -= 1) {
-      if (this.get(x, y, z) !== BLOCK.AIR) return y;
+    if (x < 0 || z < 0 || x >= NX || z >= NZ) return -1;
+    for (let y = NY - 1; y >= 0; y -= 1) {
+      if (this.solid(x, y, z)) return y;
     }
     return -1;
   }
 
-  // The highest block that counts as island ground, so trees and flowers standing on
-  // the turf do not shadow the column they grow from.
+  // The highest cell that counts as ground, so a trunk or a flower never hides the turf
+  // it sprouted from.
   topGround(x, z) {
-    for (let y = sy - 1; y >= 0; y -= 1) {
-      const block = this.get(x, y, z);
-      if (block !== BLOCK.AIR && BLOCKS[block].ground === true) return y;
+    if (x < 0 || z < 0 || x >= NX || z >= NZ) return -1;
+    for (let y = NY - 1; y >= 0; y -= 1) {
+      if (this.isGround(x, y, z)) return y;
     }
     return -1;
   }
 
-  // Protects every ground block inside a sphere. Returns how many were newly anchored,
-  // which is what the score counts.
+  // Radius of the coast at this column.
+  rimAt(x, z) {
+    if (x < 0 || z < 0 || x >= NX || z >= NZ) return 0;
+    return this.rim[z * NX + x];
+  }
+
+  // How far inside the coast the column sits. Negative is open sky.
+  rimDistance(x, z) {
+    return this.rimAt(x, z) - Math.hypot(x + 0.5 - CX, z + 0.5 - CZ);
+  }
+
+  // Claims every ground cell inside a sphere; returns how many were newly held.
   anchorAround(cx, cy, cz, radius) {
-    let fresh = 0;
     const r2 = radius * radius;
-    const y0 = Math.max(0, Math.floor(cy - radius));
-    const y1 = Math.min(sy - 1, Math.ceil(cy + radius));
-    const z0 = Math.max(0, Math.floor(cz - radius));
-    const z1 = Math.min(sz - 1, Math.ceil(cz + radius));
     const x0 = Math.max(0, Math.floor(cx - radius));
-    const x1 = Math.min(sx - 1, Math.ceil(cx + radius));
+    const x1 = Math.min(NX - 1, Math.ceil(cx + radius));
+    const y0 = Math.max(0, Math.floor(cy - radius));
+    const y1 = Math.min(NY - 1, Math.ceil(cy + radius));
+    const z0 = Math.max(0, Math.floor(cz - radius));
+    const z1 = Math.min(NZ - 1, Math.ceil(cz + radius));
+    let fresh = 0;
 
     for (let y = y0; y <= y1; y += 1) {
       for (let z = z0; z <= z1; z += 1) {
         for (let x = x0; x <= x1; x += 1) {
-          const ox = x + 0.5 - cx;
-          const oy = y + 0.5 - cy;
-          const oz = z + 0.5 - cz;
-          if (ox * ox + oy * oy + oz * oz > r2) continue;
-          const i = this.index(x, y, z);
-          const block = this.data[i];
-          if (block === BLOCK.AIR || BLOCKS[block].ground !== true) continue;
-          if (this.anchored[i] === 1) continue;
-          this.anchored[i] = 1;
-          this.anchoredCount += 1;
+          const dx = x + 0.5 - cx;
+          const dy = y + 0.5 - cy;
+          const dz = z + 0.5 - cz;
+          if (dx * dx + dy * dy + dz * dz > r2) continue;
+          const i = this.slot(x, y, z);
+          if (this.claimed[i] === 1) continue;
+          const kind = this.blocks[i];
+          if (BLOCKS[kind]?.ground !== true) continue;
+          this.claimed[i] = 1;
+          this.claimedCount += 1;
           fresh += 1;
           this.markDirty(x, z);
         }
@@ -147,86 +198,188 @@ export class World {
     return fresh;
   }
 
-  // 1 is a whole island, 0 is one with no ground left.
+  // 1 for an untouched island, 0 when no ground is left.
   integrity() {
-    if (this.initialGround === 0) return 1;
-    return Math.max(0, Math.min(1, this.groundCount / this.initialGround));
+    if (this.startGround === 0) return 1;
+    return Math.max(0, Math.min(1, this.groundCount / this.startGround));
   }
 
-  // Distance from the island's centre line; the crumble compares it with the rim radius.
-  rimDistance(x, z) {
-    return Math.hypot(x + 0.5 - sx / 2, z + 0.5 - sz / 2);
+  // Nearest crystal of either kind, for the moth that points the way. Scans each column
+  // from the top down, so the answer is the first one a digger would reach.
+  nearestCrystal(x, z, reach = 64) {
+    let best = null;
+    let bestDistance = reach * reach;
+    for (let bx = 0; bx < NX; bx += 1) {
+      const dx = bx + 0.5 - x;
+      for (let bz = 0; bz < NZ; bz += 1) {
+        const dz = bz + 0.5 - z;
+        const flat = dx * dx + dz * dz;
+        if (flat >= bestDistance) continue;
+        for (let y = NY - 1; y >= 0; y -= 1) {
+          const kind = this.blocks[this.slot(bx, y, bz)];
+          if (kind !== BLOCK.CRYSTAL && kind !== BLOCK.SUN) continue;
+          bestDistance = flat;
+          best = { x: bx + 0.5, y: y + 0.5, z: bz + 0.5, sun: kind === BLOCK.SUN };
+          break;
+        }
+      }
+    }
+    return best;
   }
 
-  // ------------------------------------------------------------- generation
+  firstOf(kind) {
+    for (let y = 0; y < NY; y += 1) {
+      for (let z = 0; z < NZ; z += 1) {
+        for (let x = 0; x < NX; x += 1) {
+          if (this.blocks[this.slot(x, y, z)] === kind) return { x, y, z };
+        }
+      }
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------- generation
 
   generate() {
     const rng = makeRng(this.seed * 7919 + 13);
-    const cx = sx / 2;
-    const cz = sz / 2;
+    this.coast(rng);
+    this.veins(rng);
+    this.crystalCrowns(rng);
+    this.sunCrystal(rng);
+    this.flowers(rng);
+  }
 
-    // 1. The coast: a noisy radius per column, with a jagged, tapering underside so the
-    //    island reads as a rock hanging in the sky rather than a flat slab.
-    for (let x = 0; x < sx; x += 1) {
-      for (let z = 0; z < sz; z += 1) {
-        const distance = Math.hypot(x + 0.5 - cx, z + 0.5 - cz);
-        const rim = 19.4 + 2.6 * fbm2(x * 0.13, z * 0.13, this.seed + 11);
-        this.rim[z * sx + x] = rim;
-        if (distance > rim) continue;
+  // The coastline, the turf line and the tapering keel under it.
+  coast(rng) {
+    for (let x = 0; x < NX; x += 1) {
+      for (let z = 0; z < NZ; z += 1) {
+        const dist = Math.hypot(x + 0.5 - CX, z + 0.5 - CZ);
+        const radius = 18.4 + 3.5 * coastNoise(x * 0.165, z * 0.165, this.seed + 3);
+        this.rim[z * NX + x] = radius;
+        if (dist > radius) continue;
 
-        const top = surface + Math.round(2.3 * fbm2(x * 0.11, z * 0.11, this.seed + 21));
-        const taper = Math.max(0, 1 - (distance / rim) ** 2);
-        const depth = 2 + Math.round(14 * taper + 1.5 * fbm2(x * 0.3, z * 0.3, this.seed + 31));
+        const rise = Math.round(2.3 * coastNoise(x * 0.095, z * 0.095, this.seed + 19));
+        const sag = Math.round(2.4 * (dist / radius) ** 2);
+        const top = WORLD.crown + rise - sag;
+        const taper = Math.max(0, 1 - (dist / radius) ** 2);
+        const depth = 3 + Math.round(15 * taper + 1.8 * keelNoise(x * 0.28, z * 0.28, this.seed));
         const bottom = Math.max(1, top - depth);
 
         for (let y = bottom; y <= top; y += 1) {
-          let block = BLOCK.STONE;
-          if (y === top) block = BLOCK.GRASS;
-          else if (y > top - 4) block = BLOCK.DIRT;
-          const i = this.index(x, y, z);
-          this.data[i] = block;
-          if (BLOCKS[block].ground) this.groundCount += 1;
+          let kind = BLOCK.STONE;
+          if (y === top) kind = BLOCK.GRASS;
+          else if (y > top - 4) kind = BLOCK.DIRT;
+          this.blocks[this.slot(x, y, z)] = kind;
+          this.groundCount += 1;
         }
       }
     }
 
-    // 2. Crystal veins: small pockets of sky-blue ore buried in the rock, a few of them
-    //    just under the turf so a shallow dig pays off.
-    for (let vein = 0; vein < 18; vein += 1) {
+    // A couple of stone spurs off the rim, so the silhouette is not a clean disc.
+    for (let spur = 0; spur < 3; spur += 1) {
       const angle = rng.range(0, Math.PI * 2);
-      const distance = rng.range(2, 15);
-      const bx = Math.floor(cx + Math.cos(angle) * distance);
-      const bz = Math.floor(cz + Math.sin(angle) * distance);
-      const top = this.topSolid(bx, bz);
-      if (top < 0) continue;
-
-      const by = top - rng.int(5) - 1;
-      const size = 2 + rng.int(2);
-      const pieces = 4 + rng.int(4);
-      for (let piece = 0; piece < pieces; piece += 1) {
-        const x = Math.max(1, Math.min(sx - 2, bx + rng.int(size + 1) - 1));
-        const z = Math.max(1, Math.min(sz - 2, bz + rng.int(size + 1) - 1));
-        const y = Math.max(1, Math.min(sy - 2, by + rng.int(2) - 1));
-        if (this.get(x, y, z) === BLOCK.STONE) this.set(x, y, z, BLOCK.CRYSTAL);
+      const start = 10 + rng.range(0, 3);
+      for (let step = 0; step < 5; step += 1) {
+        const r = start + step * 1.5;
+        const x = Math.round(CX + Math.cos(angle + step * 0.12) * r);
+        const z = Math.round(CZ + Math.sin(angle + step * 0.12) * r);
+        const top = this.topAny(x, z);
+        if (top < 1) continue;
+        for (let y = Math.max(1, top - 2); y <= top; y += 1) {
+          if (this.blocks[this.slot(x, y, z)] !== BLOCK.AIR) continue;
+          this.blocks[this.slot(x, y, z)] = y === top ? BLOCK.GRASS : BLOCK.STONE;
+          this.groundCount += 1;
+        }
       }
     }
+  }
 
-    // 3. Crystal flowers on the turf: the only source of glowseeds, so the island always
-    //    starts with a handful of them spread out from the middle.
-    let planted = 0;
-    let attempts = 0;
-    while (planted < 9 && attempts < 400) {
-      attempts += 1;
-      const x = 6 + rng.int(sx - 12);
-      const z = 6 + rng.int(sz - 12);
-      const y = this.topSolid(x, z);
-      if (y < 0 || y >= sy - 2) continue;
-      if (this.get(x, y, z) !== BLOCK.GRASS || this.get(x, y + 1, z) !== BLOCK.AIR) continue;
-      this.set(x, y + 1, z, BLOCK.FLOWER);
-      planted += 1;
+  // Buried crystal seams: short random walks that prefer to sink.
+  veins(rng) {
+    for (let vein = 0; vein < 18; vein += 1) {
+      const angle = rng.range(0, Math.PI * 2);
+      const distance = rng.range(3, 15);
+      let x = Math.round(CX + Math.cos(angle) * distance);
+      let z = Math.round(CZ + Math.sin(angle) * distance);
+      const top = this.topAny(x, z);
+      if (top < 3) continue;
+      let y = Math.max(2, top - 3 - rng.int(6));
+      const steps = 5 + rng.int(7);
+
+      for (let step = 0; step < steps; step += 1) {
+        if (this.get(x, y, z) === BLOCK.STONE) {
+          this.blocks[this.slot(x, y, z)] = BLOCK.CRYSTAL;
+        }
+        x = Math.min(NX - 2, Math.max(1, x + rng.int(3) - 1));
+        z = Math.min(NZ - 2, Math.max(1, z + rng.int(3) - 1));
+        y = Math.max(1, Math.min(NY - 2, y + (rng.chance(0.6) ? -1 : 0) + (rng.chance(0.16) ? 1 : 0)));
+      }
     }
+  }
 
-    // Generation is not a change the mesher needs to hear about: everything is built at once.
-    this.dirty.clear();
+  // Crystals breaking the turf: the first shards are visible, so nobody has to guess
+  // that mining is the point.
+  crystalCrowns(rng) {
+    let made = 0;
+    for (let attempt = 0; attempt < 360 && made < 7; attempt += 1) {
+      const angle = rng.range(0, Math.PI * 2);
+      const distance = rng.range(4.5, 13);
+      const x = Math.round(CX + Math.cos(angle) * distance);
+      const z = Math.round(CZ + Math.sin(angle) * distance);
+      const y = this.topGround(x, z);
+      if (y < 2) continue;
+      if (this.get(x, y, z) !== BLOCK.GRASS || this.get(x, y + 1, z) !== BLOCK.AIR) continue;
+      this.blocks[this.slot(x, y, z)] = BLOCK.CRYSTAL;
+
+      const ox = x + (rng.chance(0.5) ? -1 : 1);
+      const oz = z + (rng.chance(0.5) ? -1 : 1);
+      if (this.topGround(ox, oz) === y
+        && this.get(ox, y, oz) === BLOCK.GRASS
+        && this.get(ox, y + 1, oz) === BLOCK.AIR) {
+        this.blocks[this.slot(ox, y, oz)] = BLOCK.CRYSTAL;
+      }
+      made += 1;
+    }
+  }
+
+  // One gold prize near the core, buried deep enough that digging is the only way.
+  sunCrystal(rng) {
+    let x = Math.round(CX) + 2;
+    let z = Math.round(CZ) - 2;
+    let y = Math.max(3, this.topGround(x, z) - 8);
+    for (let probe = 0; probe < 14; probe += 1) {
+      if (this.get(x, y, z) === BLOCK.STONE) {
+        this.blocks[this.slot(x, y, z)] = BLOCK.SUN;
+        return;
+      }
+      y -= 1;
+      if (y < 2) break;
+    }
+    // A dead column would be unlucky; fall back to any stone near the core.
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      x = Math.round(CX) + rng.int(5) - 2;
+      z = Math.round(CZ) + rng.int(5) - 2;
+      const top = this.topGround(x, z);
+      if (top < 6) continue;
+      const probe = top - 5 - rng.int(5);
+      if (this.get(x, probe, z) === BLOCK.STONE) {
+        this.blocks[this.slot(x, probe, z)] = BLOCK.SUN;
+        return;
+      }
+    }
+  }
+
+  // Glowseed blooms. They are the only seed source, so there are always at least ten.
+  flowers(rng) {
+    let grown = 0;
+    for (let attempt = 0; attempt < 500 && grown < 12; attempt += 1) {
+      const x = 5 + rng.int(NX - 10);
+      const z = 5 + rng.int(NZ - 10);
+      const y = this.topAny(x, z);
+      if (y < 1 || y >= NY - 2) continue;
+      if (this.get(x, y, z) !== BLOCK.GRASS || this.get(x, y + 1, z) !== BLOCK.AIR) continue;
+      this.blocks[this.slot(x, y + 1, z)] = BLOCK.FLOWER;
+      grown += 1;
+    }
   }
 }

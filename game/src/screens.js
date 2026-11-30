@@ -1,35 +1,34 @@
 // screens.js — title, pause, win and game-over overlays.
 //
-// Each screen is a <section> in index.html; this module decides which one is visible and
-// fills in the numbers on the two scoring screens. Exactly one overlay at a time, and the
-// buttons are wired by id from game.js.
+// Each screen is a <section> in index.html. This module only decides which one is up,
+// fills the numbers on the two scoring screens, and forwards button clicks by id. At most
+// one overlay is ever visible.
 
-const SCREEN_IDS = {
+const BY_NAME = {
   title: 'screen-title',
   pause: 'screen-pause',
   win: 'screen-win',
   end: 'screen-end',
 };
 
-function fill(id, value) {
-  const element = document.getElementById(id);
-  if (element) element.textContent = String(value);
+function write(id, value) {
+  const node = document.getElementById(id);
+  if (node) node.textContent = String(value);
 }
 
 export class Screens {
   constructor() {
-    this.screens = {};
-    for (const [name, id] of Object.entries(SCREEN_IDS)) {
-      this.screens[name] = document.getElementById(id);
+    this.nodes = {};
+    for (const [name, id] of Object.entries(BY_NAME)) {
+      this.nodes[name] = document.getElementById(id);
     }
-    this.current = null;
+    this.visible = null;
   }
 
-  // Show one screen (or none, with null).
   show(name) {
-    this.current = name;
-    for (const [key, element] of Object.entries(this.screens)) {
-      element.classList.toggle('hidden', key !== name);
+    this.visible = name;
+    for (const [key, node] of Object.entries(this.nodes)) {
+      node.classList.toggle('hidden', key !== name);
     }
   }
 
@@ -42,17 +41,17 @@ export class Screens {
   }
 
   fillWin({ score, anchored, time }) {
-    fill('win-score', score);
-    fill('win-anchored', anchored);
-    fill('win-time', time);
+    write('win-score', score);
+    write('win-anchored', anchored);
+    write('win-time', time);
   }
 
   fillEnd({ title, reason, score, crystals, anchored, time }) {
-    fill('end-title', title);
-    fill('end-reason', reason);
-    fill('end-score', score);
-    fill('end-crystals', crystals);
-    fill('end-anchored', anchored);
-    fill('end-time', time);
+    write('end-title', title);
+    write('end-reason', reason);
+    write('end-score', score);
+    write('end-crystals', crystals);
+    write('end-anchored', anchored);
+    write('end-time', time);
   }
 }

@@ -1,76 +1,86 @@
-// random.js — deterministic numbers.
+// random.js — deterministic rolls and soft noise.
 //
-// The island, its veins, its flowers and every staged screenshot frame come from these
-// functions, so the same seed always builds the same world. mulberry32 is the stream;
-// hash noise and fbm2 shape the coastline and the turf heights.
+// One number in, one identical island out: the coast, the buried veins, the flowers and
+// every staged screenshot all draw from these functions. The generator is a mulberry32
+// stream, and the terrain is value noise read through rotated octaves with a cubic
+// (not quintic) fade, which keeps large bays while rounding the lattice corners.
 
-// The seed is stored as text because every generator here is a fresh stream.
-export function mulberry32(seed) {
-  let state = seed >>> 0;
+// mulberry32, exposed as a plain float source.
+export function seededFloats(seed) {
+  let a = (seed >>> 0) || 0x1a2b3c4d;
   return function next() {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-// A small helper bundle around the raw stream; range/int/pick/chance read better at
-// the generation site than arithmetic on a bare next().
+// The stream with the little verbs world generation wants.
 export function makeRng(seed) {
-  const next = mulberry32(seed >>> 0);
+  const next = seededFloats(seed);
   return {
     next,
-    range(min, max) {
-      return min + (max - min) * next();
-    },
-    int(count) {
-      return Math.floor(next() * count);
-    },
-    pick(list) {
-      return list[Math.floor(next() * list.length)];
-    },
-    chance(probability) {
-      return next() < probability;
-    },
+    range: (lo, hi) => lo + (hi - lo) * next(),
+    int: (count) => Math.floor(next() * count),
+    chance: (odds) => next() < odds,
+    sign: () => (next() < 0.5 ? -1 : 1),
+    pick: (items) => items[Math.floor(next() * items.length)],
   };
 }
 
-// Hash of an integer lattice point to a value in [-1, 1]. Cheap, stable, and seeded.
-function lattice(x, z, seed) {
-  let h = (seed ^ Math.imul(x, 374761393) ^ Math.imul(z, 668265263)) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return (((h ^ (h >>> 16)) >>> 0) / 4294967295) * 2 - 1;
+// Lattice hash: three integers and a salt to a float in [0, 1).
+export function lattice(x, y, z, salt) {
+  let h = Math.imul(x | 0, 0x27d4eb2d);
+  h ^= Math.imul(y | 0, 0x165667b1);
+  h ^= Math.imul(z | 0, 0x9e3779b1);
+  h = (h ^ (salt | 0)) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x7feb352d) >>> 0;
+  h = Math.imul(h ^ (h >>> 15), 0x846ca68b) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-function ease(t) {
+// Per-voxel jitter with no lattice structure at all.
+export function voxelHash(x, y, z) {
+  let h = Math.imul(x | 0, 0x165667b1) ^ Math.imul(y | 0, 0x9e3779b1) ^ Math.imul(z | 0, 0x85ebca77);
+  h = Math.imul(h ^ (h >>> 15), 0x2545f491) | 0;
+  return ((h ^ (h >>> 13)) >>> 0) / 4294967296;
+}
+
+// Cubic fade: zero slope at the lattice points, cheap and creaseless.
+function fade(t) {
   return t * t * (3 - 2 * t);
 }
 
-// Smoothly interpolated value noise.
-export function noise2(x, z, seed) {
-  const x0 = Math.floor(x);
-  const z0 = Math.floor(z);
-  const tx = ease(x - x0);
-  const tz = ease(z - z0);
-  const a = lattice(x0, z0, seed);
-  const b = lattice(x0 + 1, z0, seed);
-  const c = lattice(x0, z0 + 1, seed);
-  const d = lattice(x0 + 1, z0 + 1, seed);
-  const near = a + (b - a) * tx;
-  const far = c + (d - c) * tx;
-  return near + (far - near) * tz;
+// Value noise on the xz plane, in [-1, 1].
+export function cellNoise(x, z, salt) {
+  const ix = Math.floor(x);
+  const iz = Math.floor(z);
+  const fx = fade(x - ix);
+  const fz = fade(z - iz);
+  const nw = lattice(ix, 0, iz, salt);
+  const ne = lattice(ix + 1, 0, iz, salt);
+  const sw = lattice(ix, 0, iz + 1, salt);
+  const se = lattice(ix + 1, 0, iz + 1, salt);
+  const north = nw + (ne - nw) * fx;
+  const south = sw + (se - sw) * fx;
+  return (north + (south - north) * fz) * 2 - 1;
 }
 
-// Octave sum of noise2, normalised to [-1, 1]: three octaves is plenty for a 48-block island.
-export function fbm2(x, z, seed, octaves = 3) {
-  let sum = 0;
-  let amplitude = 1;
-  let weight = 0;
-  for (let i = 0; i < octaves; i += 1) {
-    sum += noise2(x * 2 ** i, z * 2 ** i, seed + i * 101) * amplitude;
-    weight += amplitude;
-    amplitude *= 0.5;
-  }
-  return sum / weight;
+// Two octaves; the fine one is rotated 45 degrees so its grid never aligns with the
+// broad one. Returns roughly [-1, 1]: the coastline's big sweeps plus a ragged edge.
+export function coastNoise(x, z, salt) {
+  const broad = cellNoise(x * 0.112, z * 0.112, salt + 5);
+  const fine = cellNoise(x * 0.31 + z * 0.12, z * 0.31 - x * 0.12, salt + 73);
+  return broad * 0.73 + fine * 0.27;
+}
+
+// Three octaves hung under the island, so its keel looks like broken rock rather than a
+// cone. Used only by the column-depth pass.
+export function keelNoise(x, z, salt) {
+  const a = cellNoise(x * 0.2, z * 0.2, salt + 11);
+  const b = cellNoise(x * 0.5 - z * 0.18, z * 0.5 + x * 0.18, salt + 41);
+  const c = cellNoise(x * 1.05, z * 1.05, salt + 67);
+  return a * 0.54 + b * 0.31 + c * 0.15;
 }
