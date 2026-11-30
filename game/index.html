@@ -5,15 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Cloudroot: a first-person voxel island in the sky that crumbles at the rim. Mine its crystals and plant glowseeds to grow root trees that hold the ground together.">
 <title>Cloudroot — a voxel island that is falling apart</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%235aa347'/%3E%3Cpath d='M5 12V6h3l1 2h2v4z' fill='%23e8cd9c'/%3E%3Cpath d='M6 5l2-3 2 3z' fill='%238ff3e8'/%3E%3C/svg%3E">
 <style>
   :root {
     --ink: #eaf6ff;
     --dim: #9fc3d8;
     --cyan: #8ff0ff;
     --crystal: #a8f6ff;
+    --gold: #ffd479;
     --panel: rgba(8, 20, 34, 0.62);
     --line: rgba(143, 240, 255, 0.28);
     --font: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    --display: "Trebuchet MS", "Segoe UI", sans-serif;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -34,15 +37,21 @@
     border-radius: 10px; padding: 10px 14px; backdrop-filter: blur(4px);
     box-shadow: 0 6px 24px rgba(0, 12, 24, 0.35);
   }
-  .top-left { top: 18px; left: 18px; display: flex; flex-direction: column; gap: 8px; min-width: 190px; }
-  .top-right { top: 18px; right: 18px; min-width: 220px; text-align: right; }
+  .top-left { top: 18px; left: 18px; display: flex; flex-direction: column; gap: 7px; min-width: 212px; }
+  .top-right { top: 18px; right: 18px; min-width: 244px; text-align: right; }
   .stat { display: flex; align-items: baseline; gap: 7px; font-size: 20px; font-variant-numeric: tabular-nums; }
   .stat .label { font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--dim); }
   .icon { width: 12px; height: 12px; border-radius: 2px; display: inline-block; transform: rotate(45deg); }
   .icon.crystal { background: linear-gradient(135deg, #d6ffff, #4fd6e6 60%, #2e8fa8); box-shadow: 0 0 10px rgba(143, 240, 255, 0.8); }
   .icon.seed { background: radial-gradient(circle at 35% 30%, #efffff, #7fe4c8 55%, #2f8f6e); box-shadow: 0 0 9px rgba(127, 228, 200, 0.75); }
+  .icon.root { background: linear-gradient(135deg, #d8ffd0, #6fcf8c 60%, #2f7a4a); border-radius: 50% 50% 50% 0; box-shadow: 0 0 9px rgba(120, 240, 160, 0.65); }
+  .icon.score { background: linear-gradient(135deg, #fff3cf, #ffc55c 60%, #c88a1e); border-radius: 50%; box-shadow: 0 0 9px rgba(255, 200, 90, 0.7); }
   .bar-label { font-size: 10px; letter-spacing: 0.2em; color: var(--dim); text-transform: uppercase; }
   .bar-label span { color: var(--ink); font-size: 14px; letter-spacing: 0; }
+  #integrity-word { font-size: 10px; letter-spacing: 0.16em; margin-left: 4px; text-transform: lowercase; }
+  #integrity-word[data-tone="good"] { color: #8ef0cd; }
+  #integrity-word[data-tone="warn"] { color: #ffc47a; }
+  #integrity-word[data-tone="bad"] { color: #ff7a63; }
   .bar {
     margin: 6px 0 4px; height: 9px; border-radius: 5px; overflow: hidden;
     background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.12);
@@ -57,6 +66,98 @@
   #timer { font-size: 22px; letter-spacing: 0.08em; font-variant-numeric: tabular-nums; margin-top: 2px; }
   #timer small { font-size: 10px; letter-spacing: 0.18em; color: var(--dim); margin-left: 6px; }
 
+  /* The moth's direction hint, uncovered only while a hint is available. */
+  #hint {
+    margin-top: 7px; font-size: 10px; letter-spacing: 0.08em; color: #bfe8ff;
+    opacity: 0; transition: opacity 0.3s; text-transform: lowercase;
+  }
+  #hint.on { opacity: 0.9; }
+
+  /* Feather timer, uncovered only while the double jump lasts. */
+  #feather-badge {
+    position: absolute; top: 18px; left: 50%; transform: translateX(-50%) translateY(-12px);
+    display: flex; align-items: center; gap: 8px; padding: 7px 16px 7px 12px;
+    border-radius: 999px; background: rgba(48, 32, 8, 0.6); border: 1px solid rgba(255, 212, 121, 0.4);
+    opacity: 0; transition: opacity 0.25s, transform 0.25s; backdrop-filter: blur(4px);
+  }
+  #feather-badge.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #feather-badge .quill {
+    width: 10px; height: 18px; border-radius: 6px 0;
+    background: linear-gradient(160deg, #fff6d8, #ffd479 60%, #c98f22);
+    transform: rotate(24deg); box-shadow: 0 0 10px rgba(255, 213, 121, 0.7);
+  }
+  #feather-badge .ft { font-size: 10px; letter-spacing: 0.18em; text-transform: uppercase; color: #ffe7b0; }
+  #feather-badge #feather-time { font-size: 14px; color: #fff4d4; }
+
+  /* Chain multiplier, just above the hotbar. */
+  #combo {
+    position: absolute; left: 50%; bottom: 112px; transform: translateX(-50%) scale(0.8);
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    opacity: 0; transition: opacity 0.18s, transform 0.18s;
+  }
+  #combo.on { opacity: 1; transform: translateX(-50%) scale(1); }
+  #combo.pop #combo-value { animation: combo-pop 0.3s ease; }
+  @keyframes combo-pop {
+    0% { transform: scale(1); }
+    40% { transform: scale(1.45); color: #fffbe8; }
+    100% { transform: scale(1); }
+  }
+  #combo-value {
+    font-family: var(--display); font-weight: 800;
+    font-size: 34px; line-height: 1; color: var(--gold);
+    text-shadow: 0 0 22px rgba(255, 200, 90, 0.75), 0 2px 6px rgba(0, 0, 0, 0.7);
+  }
+  #combo small { font-size: 9px; letter-spacing: 0.24em; text-transform: uppercase; color: #ffe7b0; }
+  #combo-track {
+    width: 86px; height: 4px; border-radius: 2px; overflow: hidden;
+    background: rgba(255, 255, 255, 0.16);
+  }
+  #combo-fill {
+    height: 100%; width: 100%; transform-origin: left center;
+    background: linear-gradient(90deg, #ffcf6a, #fff3c4);
+  }
+
+  /* The flashing hazard warning. */
+  #warning {
+    position: absolute; left: 50%; top: 34%; transform: translate(-50%, -50%);
+    font-family: var(--display); font-weight: 800;
+    font-size: 34px; letter-spacing: 0.12em; color: #ff6047;
+    text-shadow: 0 0 30px rgba(255, 60, 30, 1), 0 0 8px rgba(255, 120, 80, 0.9),
+      0 2px 10px rgba(0, 0, 0, 0.9);
+    -webkit-text-stroke: 1px rgba(72, 8, 0, 0.35);
+    opacity: 0; pointer-events: none;
+  }
+  #warning.on { animation: hazard 0.5s steps(2, end) infinite; }
+  @keyframes hazard {
+    0% { opacity: 0.25; transform: translate(-50%, -50%) scale(0.98); }
+    50% { opacity: 1; transform: translate(-50%, -50%) scale(1.04); }
+    100% { opacity: 0.25; transform: translate(-50%, -50%) scale(0.98); }
+  }
+  #danger-edge {
+    position: absolute; inset: 0; pointer-events: none; opacity: 0;
+    background: radial-gradient(ellipse at 50% 45%, rgba(255,80,40,0) 52%, rgba(255,70,35,0.42) 100%);
+    transition: opacity 0.3s;
+  }
+  #danger-edge.on { opacity: 1; animation: hazard-edge 0.62s ease-in-out infinite; }
+  @keyframes hazard-edge { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+
+  /* A resonance blast: the fifth shard of a chain. */
+  #surge {
+    position: absolute; left: 50%; top: 25%; transform: translate(-50%, -50%) scale(0.7);
+    font-family: var(--display); font-weight: 800;
+    font-size: clamp(24px, 3.2vw, 40px); letter-spacing: 0.18em;
+    color: #fff3c8; text-transform: uppercase;
+    text-shadow: 0 0 34px rgba(255, 210, 110, 0.95), 0 0 10px rgba(255, 240, 190, 0.9),
+      0 2px 12px rgba(0, 0, 0, 0.85);
+    opacity: 0; pointer-events: none; transition: opacity 0.15s;
+  }
+  #surge.on { opacity: 1; animation: surge-pop 0.5s ease-out; }
+  @keyframes surge-pop {
+    0% { transform: translate(-50%, -50%) scale(0.6); opacity: 0; }
+    45% { transform: translate(-50%, -50%) scale(1.12); opacity: 1; }
+    100% { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+  }
+
   #crosshair {
     position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px;
     border: 1px solid rgba(234, 246, 255, 0.75); border-radius: 50%;
@@ -70,6 +171,7 @@
     position: absolute; left: 50%; top: calc(50% + 24px); transform: translateX(-50%);
     font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase;
     color: var(--ink); text-shadow: 0 1px 6px rgba(0,0,0,0.7);
+    white-space: nowrap;
   }
 
   .hotbar { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); display: flex; gap: 8px; }
@@ -85,10 +187,10 @@
   .slot .name { font-size: 8px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); }
 
   .toast {
-    position: absolute; left: 50%; bottom: 128px; transform: translateX(-50%);
+    position: absolute; left: 50%; bottom: 168px; transform: translateX(-50%);
     font-size: 13px; letter-spacing: 0.06em; padding: 7px 16px; border-radius: 999px;
     background: rgba(8, 20, 34, 0.72); border: 1px solid var(--line);
-    opacity: 0; transition: opacity 0.25s;
+    opacity: 0; transition: opacity 0.25s; white-space: nowrap;
   }
   .toast.show { opacity: 1; }
 
@@ -105,35 +207,45 @@
   .screen > * { position: relative; }
   .kicker { font-size: 11px; letter-spacing: 0.42em; text-transform: uppercase; color: var(--cyan); margin-bottom: 14px; }
   h1 {
-    margin: 0; font-family: "Trebuchet MS", "Segoe UI", sans-serif; font-weight: 800;
-    font-size: clamp(54px, 9vw, 118px); letter-spacing: 0.06em; line-height: 0.95;
+    margin: 0; font-family: var(--display); font-weight: 800;
+    font-size: clamp(46px, 7.6vw, 100px); letter-spacing: 0.06em; line-height: 0.95;
     background: linear-gradient(180deg, #ffffff 10%, #b6f4ff 55%, #54c9e6 100%);
     -webkit-background-clip: text; background-clip: text; color: transparent;
     text-shadow: 0 0 60px rgba(120, 230, 255, 0.28);
   }
   .rule {
-    width: min(560px, 82vw); height: 1px; margin: 22px 0 18px;
+    width: min(560px, 82vw); height: 1px; margin: 16px 0 13px;
     background: linear-gradient(90deg, transparent, var(--line), transparent);
   }
   .story {
-    max-width: 600px; font-size: 15px; line-height: 1.65; color: #e2f2fb;
-    margin: 0 0 6px; text-shadow: 0 2px 14px rgba(0, 10, 20, 0.95);
+    max-width: 660px; font-size: 14px; line-height: 1.55; color: #e2f2fb;
+    margin: 0 0 4px; text-shadow: 0 2px 14px rgba(0, 10, 20, 0.95);
   }
   .story em { color: var(--crystal); font-style: normal; }
-  #screen-title { justify-content: flex-start; padding-top: 5vh; }
+  /* The twist, said once, in the largest line under the title. */
+  .twist {
+    max-width: 740px; margin: 0 0 10px; font-size: clamp(16px, 1.9vw, 21px); line-height: 1.45;
+    color: #fff3d8; letter-spacing: 0.01em;
+    text-shadow: 0 0 26px rgba(255, 190, 110, 0.35), 0 2px 14px rgba(0, 10, 20, 0.95);
+  }
+  #screen-title { justify-content: flex-start; padding-top: 2.4vh; }
   #screen-title::before {
     background: linear-gradient(180deg, rgba(4, 14, 26, 0.5), rgba(4, 14, 26, 0.12) 48%, rgba(4, 14, 26, 0.34));
   }
   .controls {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 46px;
-    margin: 22px 0 26px; padding: 12px 24px; font-size: 11.5px; color: #dceefb; text-align: left;
+    display: grid; grid-template-columns: repeat(4, auto); gap: 7px 28px;
+    margin: 10px 0 10px; padding: 10px 22px; font-size: 11.5px; color: #dceefb; text-align: left;
     text-shadow: 0 1px 3px rgba(0, 8, 16, 0.95);
-    white-space: nowrap; width: fit-content;
+    white-space: nowrap; width: fit-content; max-width: 92vw;
     /* The key list sits over lit turf on a 720p screen; without this plate it washes out. */
     background: rgba(4, 14, 26, 0.52); border: 1px solid rgba(143, 240, 255, 0.16);
     border-radius: 12px; backdrop-filter: blur(3px);
   }
-  .controls b { color: var(--ink); font-weight: 600; display: inline-block; min-width: 92px; }
+  .controls b { color: var(--ink); font-weight: 600; display: inline-block; margin-right: 6px; }
+  .controls .foot { grid-column: 1 / -1; font-size: 10.5px; color: #ffdf9e; letter-spacing: 0.02em; }
+  @media (max-width: 820px) {
+    .controls { grid-template-columns: repeat(2, auto); }
+  }
   button {
     font-family: var(--font); font-size: 15px; letter-spacing: 0.16em; text-transform: uppercase;
     color: #04202a; background: linear-gradient(180deg, #bdf7ff, #6fd9ee); border: none;
@@ -148,7 +260,7 @@
   }
   .hint { margin-top: 16px; font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; color: rgba(159, 195, 216, 0.75); }
   .big-title {
-    font-family: "Trebuchet MS", "Segoe UI", sans-serif; font-weight: 800;
+    font-family: var(--display); font-weight: 800;
     font-size: clamp(40px, 6vw, 74px); margin: 0 0 8px; letter-spacing: 0.04em;
   }
   .big-title.good { color: #a8ffdc; text-shadow: 0 0 50px rgba(90, 255, 200, 0.25); }
@@ -161,6 +273,29 @@
     color: var(--ink); margin-top: 4px; font-variant-numeric: tabular-nums;
   }
   .buttons { display: flex; gap: 14px; }
+  #screen-win::before {
+    background: radial-gradient(ellipse at 50% 42%, rgba(6, 20, 34, 0.24) 0%,
+      rgba(4, 14, 26, 0.6) 62%, rgba(4, 14, 26, 0.82) 100%);
+  }
+  #screen-win > * { z-index: 1; }
+  #screen-win .big-title.good { animation: win-glow 1.6s ease-out; }
+  @keyframes win-glow {
+    0% { transform: scale(0.86); text-shadow: 0 0 90px rgba(120, 255, 210, 0.95); }
+    60% { transform: scale(1.04); }
+    100% { transform: scale(1); text-shadow: 0 0 50px rgba(90, 255, 200, 0.25); }
+  }
+  /* A single gold shockwave behind the win text, on top of the particle burst. */
+  #screen-win::after {
+    content: ""; position: absolute; left: 50%; top: 46%; width: min(74vw, 760px);
+    aspect-ratio: 1; transform: translate(-50%, -50%); border-radius: 50%; z-index: 0;
+    border: 2px solid rgba(255, 212, 121, 0.55); pointer-events: none;
+    box-shadow: inset 0 0 90px rgba(255, 212, 121, 0.16), 0 0 70px rgba(255, 212, 121, 0.18);
+    animation: win-burst 1.6s ease-out backwards;
+  }
+  @keyframes win-burst {
+    from { opacity: 0.95; transform: translate(-50%, -50%) scale(0.18); }
+    to { opacity: 0; transform: translate(-50%, -50%) scale(1.12); }
+  }
   #shot-badge { display: none; }
 </style>
 </head>
@@ -169,16 +304,32 @@
 <div id="vignette"></div>
 
 <div id="hud" class="hidden">
+  <div id="danger-edge"></div>
   <div class="panel top-left">
-    <div class="stat"><span class="icon crystal"></span><span id="crystals">0</span><span class="label">crystals</span></div>
+    <div class="stat"><span class="icon score"></span><span id="score">0</span><span class="label">score</span></div>
+    <div class="stat"><span class="icon crystal"></span><span id="crystals">0/25</span><span class="label">crystals</span></div>
     <div class="stat"><span class="icon seed"></span><span id="seeds">0</span><span class="label">glowseeds</span></div>
+    <div class="stat"><span class="icon root"></span><span id="roots">0</span><span class="label">blocks held</span></div>
   </div>
   <div class="panel top-right">
-    <div class="bar-label">island integrity <span id="integrity">100%</span></div>
+    <div class="bar-label">island integrity <span id="integrity">100%</span><span id="integrity-word" data-tone="good">stable</span></div>
     <div class="bar"><div id="integrity-fill"></div></div>
     <div id="timer">0:00<small>elapsed</small></div>
+    <div id="hint">moth points north · crystal 20 blocks</div>
   </div>
+  <div id="feather-badge">
+    <span class="quill"></span>
+    <span class="ft">double jump</span>
+    <span id="feather-time">20s</span>
+  </div>
+  <div id="warning">CRUMBLING!</div>
+  <div id="surge">Resonance</div>
   <div id="target" class="target"></div>
+  <div id="combo">
+    <span id="combo-value">×2</span>
+    <small>chain</small>
+    <div id="combo-track"><div id="combo-fill"></div></div>
+  </div>
   <div id="hotbar" class="hotbar"></div>
   <div id="toast" class="toast"></div>
   <div id="crosshair"></div>
@@ -189,18 +340,19 @@
     <div class="kicker">a voxel island in the sky</div>
     <h1>CLOUDROOT</h1>
     <div class="rule"></div>
-    <p class="story">The last floating island is coming apart at the rim.<br>
-    Mine its crystals, and plant <em>glowseeds</em> in the turf: a root tree grows in twenty seconds
-    and holds the ground around it together. Anchored ground never crumbles.</p>
+    <p class="twist">The island is crumbling — plant Glowseeds, grow Root Trees, hold it together.</p>
+    <p class="story">Harvest <em>glowseeds</em> from the crystal blooms and plant them in bare turf: the Root
+    Tree that grows anchors every block around it.</p>
     <div class="controls">
-      <div><b>WASD</b> move &nbsp;·&nbsp; <b>Shift</b> sprint</div>
+      <div><b>WASD</b> move</div>
+      <div><b>Shift</b> sprint</div>
       <div><b>Space</b> jump</div>
-      <div><b>Mouse</b> look &nbsp;·&nbsp; <b>Click</b> mine</div>
-      <div><b>Right click</b> place block</div>
-      <div><b>1 – 5 / wheel</b> choose block</div>
-      <div><b>E</b> plant glowseed &nbsp;·&nbsp; <b>R</b> restart</div>
+      <div><b>Mouse</b> look</div>
+      <div><b>Click</b> mine</div>
+      <div><b>Right click</b> place</div>
+      <div><b>E</b> plant seed</div>
       <div><b>Esc / P</b> pause</div>
-      <div><b>Goal</b> 25 crystals, then stabilize</div>
+      <div class="foot">1–5 / wheel choose block &nbsp;·&nbsp; a feather grants a second jump &nbsp;·&nbsp; R restarts &nbsp;·&nbsp; goal: 25 crystals</div>
     </div>
     <button id="start-button">Start</button>
     <div class="hint">click the island to take the mouse</div>
@@ -209,13 +361,14 @@
   <section id="screen-pause" class="screen hidden">
     <div class="kicker">the island waits</div>
     <h2 class="big-title">Paused</h2>
+    <p class="story">The rim is still counting down. Take a breath.</p>
     <div class="buttons">
       <button id="resume-button">Resume</button>
       <button id="pause-restart" class="ghost">Restart</button>
     </div>
   </section>
 
-  <section id="screen-win" class="screen hidden">
+<section id="screen-win" class="screen hidden">
     <div class="kicker">twenty-five crystals</div>
     <h2 class="big-title good">The island holds</h2>
     <p class="story">Roots lace the bedrock and the sky stops pulling. Cloudroot is stable —<br>but the edge still whispers. Keep mining, keep planting.</p>
@@ -228,6 +381,7 @@
       <button id="win-continue">Endless</button>
       <button id="win-restart" class="ghost">Restart</button>
     </div>
+    <div class="hint">endless: the rim never stops</div>
   </section>
 
   <section id="screen-end" class="screen hidden">
